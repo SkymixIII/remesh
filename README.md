@@ -4,7 +4,9 @@ Outil en ligne de commande, écrit en Rust, qui **remaille des scans 3D en quads
 (quad remesh) pour les utiliser ensuite dans Blender.
 
 - Entrée : `.obj`, `.glb` / `.gltf` (y compris Draco et les fichiers Sketchfab), `.fbx`
-- Sortie : `.obj` (conseillé), `.fbx` ou `.glb`
+- Sortie : `.obj`, `.fbx` ou `.glb`
+- **Textures** : la couleur du scan (texture, matériaux ou couleurs de sommets) est transférée
+  sur le nouveau maillage, avec de nouvelles UV et une carte de normales pour les petits détails
 - 100 % de quads par défaut, maillage fermé et propre (pas d'arêtes non-manifold)
 - Rapide : environ 1 s pour un scan de 100 000 triangles, environ 13 s pour 1,6 million (4 cœurs)
 - Deux façons de l'utiliser : une **interface graphique** (`remesh-gui`) ou la **ligne de commande** (`remesh`)
@@ -14,6 +16,10 @@ Outil en ligne de commande, écrit en Rust, qui **remaille des scans 3D en quads
 | Armadillo (100 k triangles → 5 400 quads, 0,9 s) |
 |---|
 | ![armadillo](docs/armadillo.png) |
+
+| Textures : scan d'origine (5 900 triangles) · résultat FBX (3 900 quads) dans Blender · texture générée |
+|---|
+| ![textures](docs/textures.png) |
 
 | Lapin de Stanford abîmé exprès : bruit, triangles en vrac, faces retournées, doublons, débris (0,8 s) |
 |---|
@@ -42,9 +48,12 @@ Lance `remesh-gui` (double-clic), ou `remesh-gui mon_scan.glb` pour ouvrir direc
 
 1. **Ouvrir** un scan, ou le glisser dans la fenêtre.
 2. Régler le **nombre de faces** (curseur ou raccourcis 1 k / 5 k / 20 k / 50 k) et le type de faces.
-3. Cliquer sur **Remailler** (Ctrl+Entrée). Le calcul tourne en arrière-plan.
-4. Comparer avec les boutons **Original / Résultat** en haut de la vue 3D.
-5. **Exporter** (Ctrl+E) en OBJ, FBX ou GLB.
+3. Section **Textures** : si le scan a des couleurs, elles seront transférées (taille 1K, 2K ou 4K,
+   carte de normales en option). Décocher pour ne garder que la forme.
+4. Cliquer sur **Remailler** (Ctrl+Entrée). Le calcul tourne en arrière-plan.
+5. Comparer avec les boutons **Original / Résultat** en haut de la vue 3D (bouton **Couleurs**
+   pour afficher ou masquer la texture).
+6. **Exporter** (Ctrl+E) en OBJ, FBX ou GLB.
 
 Dans la vue 3D, comme dans Blender : glisser pour tourner, clic droit (ou Maj + glisser) pour
 déplacer, molette pour zoomer, double-clic pour recentrer.
@@ -52,7 +61,8 @@ déplacer, molette pour zoomer, double-clic pour recentrer.
 ## Ligne de commande
 
 ```sh
-# Le plus simple : environ 5 000 quads, résultat dans mon_scan_remesh.obj
+# Le plus simple : environ 5 000 quads, résultat dans mon_scan_remesh.fbx
+# (ou .obj si le scan n'a pas de couleur), textures PNG à côté
 remesh mon_scan.glb
 
 # Choisir le nombre de faces et le fichier de sortie
@@ -66,7 +76,10 @@ Puis dans Blender : *Fichier > Importer > Wavefront (.obj)* (ou *FBX*).
 | Option | Effet | Défaut |
 |---|---|---|
 | `-f, --faces N` | Nombre de faces visé (approximatif, souvent 5 à 15 % en dessous) | 5000 |
-| `-o, --output F` | Fichier de sortie (`.obj`, `.fbx`, `.glb`) | `<entrée>_remesh.obj` |
+| `-o, --output F` | Fichier de sortie (`.obj`, `.fbx`, `.glb`) | `<entrée>_remesh.fbx` avec textures, sinon `.obj` |
+| `--texture-size N` | Taille de la texture générée, en pixels | 2048 |
+| `--no-textures` | Ne transfère pas la couleur : forme seulement | non |
+| `--no-normal-map` | Pas de carte de normales | non |
 | `--quad-dominant` | Faces plus grandes avec quelques triangles, au lieu de 100 % de quads | non |
 | `--normal-smoothing N` | Lissage des normales avant calcul. À augmenter si le scan est très bruité | 3 |
 | `--relax N` | Passes de lissage des quads, avec recollage sur le scan | 5 |
@@ -79,10 +92,15 @@ Puis dans Blender : *Fichier > Importer > Wavefront (.obj)* (ou *FBX*).
 
 ### Quel format de sortie choisir ?
 
-- **OBJ** : le meilleur choix pour Blender. Les quads sont conservés tels quels.
-- **FBX** : quads conservés aussi (FBX binaire 7.4, vérifié avec l'import FBX de Blender 5.3).
-  Contient seulement la géométrie, sans matériaux ni UV.
-- **GLB** : le glTF ne stocke que des triangles. Chaque quad est coupé en deux. Dans Blender,
+- **FBX** : le meilleur choix avec des textures. Quads conservés, et dans Blender la couleur et
+  la carte de normales sont branchées toutes seules dans le matériau. Les textures sont des
+  fichiers PNG à côté du `.fbx` (`<nom>_color.png`, `<nom>_normal.png`) : garde-les ensemble.
+- **OBJ** : le meilleur choix sans textures. Quads conservés. Avec textures, la couleur est
+  branchée toute seule (fichier `.mtl` + PNG). La carte de normales est écrite mais pas branchée,
+  car l'import OBJ de Blender la lirait comme une couleur et fausserait l'éclairage. Pour la
+  brancher : nœud *Image Texture* en *Non-Color* > nœud *Normal Map* > entrée *Normal*.
+- **GLB** : un seul fichier avec les textures dedans, idéal pour le web ou Sketchfab. Mais le
+  glTF ne stocke que des triangles : chaque quad est coupé en deux. Dans Blender,
   *Mode Édition > Tout sélectionner > Face > Triangles en quadrilatères* (Alt+J) refait les quads.
 
 ## Comment ça marche (version simple)
@@ -101,6 +119,11 @@ Puis dans Blender : *Fichier > Importer > Wavefront (.obj)* (ou *FBX*).
    bouche les petits trous dus au calcul (pas les vrais trous du scan) et on découpe en quads.
 6. **Finition** : quelques passes de lissage, et chaque sommet est recollé sur la surface
    d'origine.
+7. **Textures** (si le scan a des couleurs) : le nouveau maillage est découpé en îlots presque
+   plats, dépliés à plat et rangés dans une image carrée (de nouvelles UV, comme le
+   *Smart UV Project* de Blender). Puis, pour chaque pixel de la nouvelle image, on cherche le
+   point le plus proche sur le scan d'origine et on y lit sa couleur (*bake*). La carte de normales
+   garde l'aspect des petits reliefs perdus au remaillage.
 
 Les étapes 3 et 4 reprennent la méthode d'*Instant Meshes* (Jakob, Tarini, Panozzo,
 Sorkine-Hornung, 2015). Elles sont calculées sur une hiérarchie de maillages, du plus grossier
@@ -109,8 +132,9 @@ au plus fin, et en parallèle sur tous les cœurs. C'est ce qui rend l'outil rap
 ## Limites connues
 
 - Les arêtes vives (objets mécaniques) ne sont pas encore suivies en priorité.
-- Les UV, couleurs et matériaux du scan ne sont pas transférés : seule la forme est remaillée
-  (le *bake* des textures se fait ensuite dans Blender).
+- Seule la couleur de base est transférée (pas la rugosité, le métal, etc.), et les UV
+  automatiques ont des coutures entre îlots : c'est fait pour un scan, pas pour peindre à la main.
+- Une texture 4K sur un scan d'un million de triangles prend environ 15 s de plus.
 - Les GLB compressés avec meshopt ne sont pas lus (ceux en Draco, oui) : il faut les ré-exporter sans compression.
 - Le nombre de faces est approximatif, surtout sur un scan très bruité.
 
@@ -135,4 +159,7 @@ Organisation du code (`src/`) :
 | `field.rs` | Hiérarchie, champs d'orientation et de position |
 | `extract.rs` | Construction des quads |
 | `project.rs` | Lissage et recollage sur la surface |
+| `uv.rs` | Dépliage UV automatique du résultat |
+| `bake.rs` | Transfert de la couleur et carte de normales |
+| `texture.rs` | Lecture, échantillonnage et écriture des images |
 | `io/` | Lecture et écriture OBJ, glTF/GLB, FBX |

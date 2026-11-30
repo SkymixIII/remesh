@@ -13,8 +13,8 @@ struct Args {
     /// Fichier d'entrée (.obj, .glb, .gltf, .fbx)
     input: PathBuf,
 
-    /// Fichier de sortie (.obj conseillé pour Blender, .fbx ou .glb).
-    /// Par défaut : <entrée>_remesh.obj
+    /// Fichier de sortie (.obj, .fbx ou .glb). Par défaut : <entrée>_remesh.obj,
+    /// ou <entrée>_remesh.fbx si le scan a des couleurs (textures)
     #[arg(short, long)]
     output: Option<PathBuf>,
 
@@ -55,6 +55,18 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     seed: u64,
 
+    /// Ne transfère pas la couleur (texture) du scan sur le résultat
+    #[arg(long)]
+    no_textures: bool,
+
+    /// Taille de la texture générée, en pixels (côté du carré)
+    #[arg(long, default_value_t = 2048)]
+    texture_size: u32,
+
+    /// Ne génère pas de carte de normales (détails fins du scan)
+    #[arg(long)]
+    no_normal_map: bool,
+
     /// Nombre de threads (0 = tous les cœurs)
     #[arg(short = 'j', long, default_value_t = 0)]
     threads: usize,
@@ -73,10 +85,6 @@ fn run() -> Result<()> {
         rayon::ThreadPoolBuilder::new().num_threads(args.threads).build_global().ok();
     }
     let t_all = Instant::now();
-    let output = args.output.clone().unwrap_or_else(|| {
-        let stem = args.input.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
-        args.input.with_file_name(format!("{stem}_remesh.obj"))
-    });
 
     let t = Instant::now();
     let input = io::load(&args.input)?;
@@ -97,8 +105,18 @@ fn run() -> Result<()> {
         weld: args.weld,
         min_component: args.min_component,
         seed: args.seed,
+        textures: !args.no_textures,
+        texture_size: args.texture_size,
+        normal_map: !args.no_normal_map,
     };
     let out = remesh(&input, &opts, &|msg| println!("{msg}"))?;
+
+    // Par défaut : OBJ, ou FBX quand il y a des textures (quads + couleur + normales dans Blender).
+    let textured = out.look.materials.iter().any(|m| m.texture.is_some());
+    let output = args.output.clone().unwrap_or_else(|| {
+        let stem = args.input.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
+        args.input.with_file_name(format!("{stem}_remesh.{}", if textured { "fbx" } else { "obj" }))
+    });
 
     io::save(&output, &out)?;
     let (t3, q4, o) = out.face_stats();
@@ -111,6 +129,11 @@ fn run() -> Result<()> {
         o,
         output.display()
     );
+    if textured && !output.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb")) {
+        let stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("remesh");
+        let normal = if opts.normal_map { format!(", {stem}_normal.png") } else { String::new() };
+        println!("Textures     : {stem}_color.png{normal} (à garder à côté du fichier)");
+    }
     println!("Temps total  : {:.2} s", t_all.elapsed().as_secs_f64());
     Ok(())
 }

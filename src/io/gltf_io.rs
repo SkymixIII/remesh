@@ -1,10 +1,13 @@
 use super::file_name;
+use crate::math::HashMap;
 use crate::math::Vec3;
-use crate::mesh::{PolyMesh, bbox};
+use crate::mesh::{Image, Material, PolyMesh, bbox};
+use crate::texture;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 type Mat4 = [[f64; 4]; 4]; // colonnes (convention glTF)
 
@@ -51,7 +54,8 @@ pub fn load(path: &Path) -> Result<PolyMesh> {
     let base = path.parent().unwrap_or(Path::new("."));
     let buffers: Vec<Vec<u8>> =
         arr(&doc, "buffers").iter().enumerate().map(|(i, b)| load_buffer(b, i, blob, base)).collect::<Result<_>>()?;
-    let ctx = Ctx { doc: &doc, buffers };
+    let ctx = Ctx { doc: &doc, buffers, base };
+    let (materials, mat_infos) = read_materials(&ctx);
 
     let identity: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     let nodes = arr(&doc, "nodes");
@@ -85,7 +89,7 @@ pub fn load(path: &Path) -> Result<PolyMesh> {
         if let Some(mi) = node.get("mesh").and_then(Value::as_u64) {
             let mesh = arr(&doc, "meshes").get(mi as usize).ok_or_else(|| anyhow!("maillage {mi} introuvable"))?;
             for prim in arr(mesh, "primitives") {
-                read_primitive(&ctx, prim, &world, &mut out)?;
+                read_primitive(&ctx, prim, &world, &mat_infos, &mut out)?;
             }
         }
         for c in arr(node, "children") {
@@ -96,6 +100,13 @@ pub fn load(path: &Path) -> Result<PolyMesh> {
     }
     if out.faces.is_empty() {
         bail!("aucun maillage triangulaire trouvé dans {}", file_name(path));
+    }
+    out.look.materials = materials;
+    if !out.look.face_uv.is_empty() {
+        out.look.face_uv.resize(out.faces.len(), vec![[0.0, 0.0]; 3]);
+    }
+    if !out.look.vertex_colors.is_empty() {
+        out.look.vertex_colors.resize(out.positions.len(), [1.0; 3]);
     }
     Ok(out)
 }
@@ -205,6 +216,7 @@ fn node_matrix(n: &Value) -> Mat4 {
 struct Ctx<'a> {
     doc: &'a Value,
     buffers: Vec<Vec<u8>>,
+    base: &'a Path,
 }
 
 impl Ctx<'_> {
@@ -310,106 +322,377 @@ fn read_component(data: &[u8], o: usize, ctype: usize, normalized: bool) -> Resu
     })
 }
 
-fn read_primitive(ctx: &Ctx, prim: &Value, world: &Mat4, out: &mut PolyMesh) -> Result<()> {
+/// Matériau glTF lu : couleur, texture, et canal UV / transformation à utiliser.
+struct GltfMat {
+    tex_coord: usize,
+    /// Transformation KHR_texture_transform : (u, v) -> (a u + b v + c, d u + e v + f).
+    transform: Option<[f32; 6]>,
+}
+
+fn texture_ref(
+    ctx: &Ctx,
+    info: &Value,
+    cache: &mut HashMap<usize, Option<Arc<Image>>>,
+) -> (Option<Arc<Image>>, usize, Option<[f32; 6]>) {
+    let mut tex_coord = num(info, "texCoord").unwrap_or(0);
+    let mut transform = None;
+    if let Some(t) = info.get("extensions").and_then(|e| e.get("KHR_texture_transform")) {
+        let off = floats::<2>(t, "offset").unwrap_or([0.0, 0.0]);
+        let sc = floats::<2>(t, "scale").unwrap_or([1.0, 1.0]);
+        let rot = t.get("rotation").and_then(Value::as_f64).unwrap_or(0.0);
+        let (c, s) = (rot.cos(), rot.sin());
+        transform = Some([
+            (c * sc[0]) as f32,
+            (s * sc[1]) as f32,
+            off[0] as f32,
+            (-s * sc[0]) as f32,
+            (c * sc[1]) as f32,
+            off[1] as f32,
+        ]);
+        if let Some(tc) = num(t, "texCoord") {
+            tex_coord = tc;
+        }
+    }
+    let image = num(info, "index")
+        .and_then(|ti| arr(ctx.doc, "textures").get(ti))
+        .and_then(|t| {
+            // Source standard, ou extensions d'images (WebP…).
+            num(t, "source").or_else(|| t.get("extensions")?.as_object()?.values().find_map(|e| num(e, "source")))
+        })
+        .and_then(|ii| cache.entry(ii).or_insert_with(|| load_image(ctx, ii)).clone());
+    (image, tex_coord, transform)
+}
+
+fn load_image(ctx: &Ctx, index: usize) -> Option<Arc<Image>> {
+    let img = arr(ctx.doc, "images").get(index)?;
+    if let Some(bv) = num(img, "bufferView") {
+        return texture::decode(ctx.buffer_view(bv).ok()?.0);
+    }
+    let uri = img.get("uri")?.as_str()?;
+    if uri.starts_with("data:") {
+        use base64::Engine;
+        let data = uri.split_once(";base64,")?.1;
+        return texture::decode(&base64::engine::general_purpose::STANDARD.decode(data).ok()?);
+    }
+    texture::load_file(ctx.base, &percent_decode(uri))
+}
+
+/// Lit les matériaux : couleur de base (metal/roughness ou spéculaire/brillance de Sketchfab).
+fn read_materials(ctx: &Ctx) -> (Vec<Material>, Vec<GltfMat>) {
+    let mut cache = HashMap::default();
+    let mut mats = Vec::new();
+    let mut infos = Vec::new();
+    for m in arr(ctx.doc, "materials") {
+        let pbr = m.get("pbrMetallicRoughness");
+        let sg = m.get("extensions").and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"));
+        let (factor, tex_info) = match (sg, pbr) {
+            (Some(sg), _)
+                if sg.get("diffuseTexture").is_some() || pbr.and_then(|p| p.get("baseColorTexture")).is_none() =>
+            {
+                (floats::<4>(sg, "diffuseFactor"), sg.get("diffuseTexture"))
+            }
+            (_, Some(p)) => (floats::<4>(p, "baseColorFactor"), p.get("baseColorTexture")),
+            _ => (None, None),
+        };
+        let f = factor.unwrap_or([1.0; 4]);
+        let (texture, tex_coord, transform) = match tex_info {
+            Some(t) => texture_ref(ctx, t, &mut cache),
+            None => (None, 0, None),
+        };
+        mats.push(Material {
+            name: m.get("name").and_then(Value::as_str).unwrap_or("material").to_string(),
+            color: [f[0] as f32, f[1] as f32, f[2] as f32, f[3] as f32],
+            texture,
+            normal_map: None,
+        });
+        infos.push(GltfMat { tex_coord, transform });
+    }
+    // Matériau par défaut (primitives sans matériau).
+    mats.push(Material::default());
+    infos.push(GltfMat { tex_coord: 0, transform: None });
+    (mats, infos)
+}
+
+/// Données lues pour une primitive avant de l'ajouter au maillage.
+struct Prim {
+    positions: Vec<[f64; 3]>,
+    uv: Option<Vec<[f32; 2]>>,
+    colors: Option<Vec<[f32; 3]>>,
+    tris: Vec<[u32; 3]>,
+}
+
+fn read_primitive(ctx: &Ctx, prim: &Value, world: &Mat4, mats: &[GltfMat], out: &mut PolyMesh) -> Result<()> {
     let mode = num(prim, "mode").unwrap_or(4);
     if !(4..=6).contains(&mode) {
         return Ok(()); // points ou lignes : pas de surface
     }
-    let base = out.positions.len() as u32;
+    let mat_index = num(prim, "material").filter(|&m| m < mats.len() - 1).unwrap_or(mats.len() - 1);
+    let info = &mats[mat_index];
+    let uv_name = format!("TEXCOORD_{}", info.tex_coord);
 
-    // Maillage compressé en Draco.
-    if let Some(draco) = prim.get("extensions").and_then(|e| e.get("KHR_draco_mesh_compression")) {
-        let (data, _) = ctx.buffer_view(num(draco, "bufferView").ok_or_else(|| anyhow!("Draco sans bufferView"))?)?;
-        let uid = draco
-            .get("attributes")
-            .and_then(|a| a.get("POSITION"))
-            .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("Draco sans attribut POSITION"))?;
-        let mut buffer = draco_core::DecoderBuffer::new(data);
-        let mut decoder = draco_core::MeshDecoder::new();
-        let mut mesh = draco_core::Mesh::new();
-        decoder.decode(&mut buffer, &mut mesh).map_err(|e| anyhow!("décodage Draco impossible : {e:?}"))?;
-        let att =
-            mesh.attribute_by_unique_id(uid as u32).ok_or_else(|| anyhow!("attribut Draco POSITION introuvable"))?;
-        let np = mesh.num_points();
-        let pos = att.read_f32s(np, 3);
-        out.positions.extend(pos.chunks_exact(3).map(|p| transform(world, [p[0] as f64, p[1] as f64, p[2] as f64])));
-        for f in mesh.faces() {
-            out.faces.push(vec![f[0].0 + base, f[1].0 + base, f[2].0 + base]);
+    let p = if let Some(draco) = prim.get("extensions").and_then(|e| e.get("KHR_draco_mesh_compression")) {
+        read_draco(ctx, draco, &uv_name)?
+    } else {
+        let attrs = prim.get("attributes");
+        let Some(pi) = attrs.and_then(|a| num(a, "POSITION")) else { return Ok(()) };
+        let (pos, nc) = ctx.read_accessor(pi)?;
+        if nc != 3 {
+            bail!("positions qui ne sont pas en 3D");
         }
-        return Ok(());
-    }
+        let positions: Vec<[f64; 3]> = pos.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
+        let count = positions.len() as u32;
+        let uv = match attrs.and_then(|a| num(a, &uv_name)) {
+            Some(ui) => {
+                let (v, _) = ctx.read_accessor(ui)?;
+                Some(v.chunks_exact(2).map(|t| [t[0] as f32, t[1] as f32]).collect())
+            }
+            None => None,
+        };
+        let colors = match attrs.and_then(|a| num(a, "COLOR_0")) {
+            Some(ci) => {
+                let (v, n) = ctx.read_accessor(ci)?;
+                Some(
+                    v.chunks_exact(n.max(1))
+                        .map(|c| [c[0] as f32, c[1.min(n - 1)] as f32, c[2.min(n - 1)] as f32])
+                        .collect(),
+                )
+            }
+            None => None,
+        };
+        let idx: Vec<u32> = match num(prim, "indices") {
+            Some(ii) => ctx.read_accessor(ii)?.0.into_iter().map(|x| x as u32).collect(),
+            None => (0..count).collect(),
+        };
+        let tris: Vec<[u32; 3]> = match mode {
+            4 => idx.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect(),
+            5 => (2..idx.len())
+                .map(|i| if i % 2 == 0 { [idx[i - 2], idx[i - 1], idx[i]] } else { [idx[i - 1], idx[i - 2], idx[i]] })
+                .collect(),
+            _ => (2..idx.len()).map(|i| [idx[0], idx[i - 1], idx[i]]).collect(),
+        };
+        let tris = tris.into_iter().filter(|t| t.iter().all(|&v| v < count)).collect();
+        Prim { positions, uv, colors, tris }
+    };
 
-    let Some(pi) = prim.get("attributes").and_then(|a| num(a, "POSITION")) else { return Ok(()) };
-    let (pos, nc) = ctx.read_accessor(pi)?;
-    if nc != 3 {
-        bail!("positions qui ne sont pas en 3D");
+    // Ajout au maillage commun.
+    let base = out.positions.len() as u32;
+    out.positions.extend(p.positions.iter().map(|&q| transform(world, q)));
+    let n = p.positions.len();
+    match &p.colors {
+        Some(c) if c.len() == n => {
+            out.look.vertex_colors.resize(base as usize, [1.0; 3]);
+            out.look.vertex_colors.extend_from_slice(c);
+        }
+        _ if !out.look.vertex_colors.is_empty() => out.look.vertex_colors.resize(base as usize + n, [1.0; 3]),
+        _ => {}
     }
-    let count = (pos.len() / 3) as u32;
-    out.positions.extend(pos.chunks_exact(3).map(|p| transform(world, [p[0], p[1], p[2]])));
-    let idx: Vec<u32> = match num(prim, "indices") {
-        Some(ii) => ctx.read_accessor(ii)?.0.into_iter().map(|x| x as u32).collect(),
-        None => (0..count).collect(),
+    let uv_at = |v: u32| -> [f32; 2] {
+        let Some(uv) = &p.uv else { return [0.0, 0.0] };
+        let [u, w] = uv.get(v as usize).copied().unwrap_or([0.0, 0.0]);
+        let [u, w] = match info.transform {
+            Some(t) => [t[0] * u + t[1] * w + t[2], t[3] * u + t[4] * w + t[5]],
+            None => [u, w],
+        };
+        [u, 1.0 - w] // glTF : v vers le bas ; ici : v vers le haut (OBJ / Blender)
     };
-    let tris: Vec<[u32; 3]> = match mode {
-        4 => idx.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect(),
-        5 => (2..idx.len())
-            .map(|i| if i % 2 == 0 { [idx[i - 2], idx[i - 1], idx[i]] } else { [idx[i - 1], idx[i - 2], idx[i]] })
-            .collect(),
-        _ => (2..idx.len()).map(|i| [idx[0], idx[i - 1], idx[i]]).collect(),
-    };
-    for t in tris {
-        if t.iter().all(|&v| v < count) {
-            out.faces.push(vec![t[0] + base, t[1] + base, t[2] + base]);
+    if p.uv.is_some() && out.look.face_uv.len() < out.faces.len() {
+        out.look.face_uv.resize(out.faces.len(), vec![[0.0, 0.0]; 3]);
+    }
+    for t in &p.tris {
+        out.faces.push(vec![t[0] + base, t[1] + base, t[2] + base]);
+        out.look.face_material.push(mat_index as u32);
+        if p.uv.is_some() || !out.look.face_uv.is_empty() {
+            out.look.face_uv.push(t.iter().map(|&v| uv_at(v)).collect());
         }
     }
     Ok(())
 }
 
+fn read_draco(ctx: &Ctx, draco: &Value, uv_name: &str) -> Result<Prim> {
+    let (data, _) = ctx.buffer_view(num(draco, "bufferView").ok_or_else(|| anyhow!("Draco sans bufferView"))?)?;
+    let attr_id = |name: &str| draco.get("attributes").and_then(|a| a.get(name)).and_then(Value::as_u64);
+    let uid = attr_id("POSITION").ok_or_else(|| anyhow!("Draco sans attribut POSITION"))?;
+    let mut buffer = draco_core::DecoderBuffer::new(data);
+    let mut decoder = draco_core::MeshDecoder::new();
+    let mut mesh = draco_core::Mesh::new();
+    decoder.decode(&mut buffer, &mut mesh).map_err(|e| anyhow!("décodage Draco impossible : {e:?}"))?;
+    let np = mesh.num_points();
+    let att = mesh.attribute_by_unique_id(uid as u32).ok_or_else(|| anyhow!("attribut Draco POSITION introuvable"))?;
+    let positions = att.read_f32s(np, 3).chunks_exact(3).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
+    let uv = attr_id(uv_name)
+        .and_then(|id| mesh.attribute_by_unique_id(id as u32))
+        .map(|a| a.read_f32s(np, 2).chunks_exact(2).map(|t| [t[0], t[1]]).collect());
+    let colors = attr_id("COLOR_0").and_then(|id| mesh.attribute_by_unique_id(id as u32)).map(|a| {
+        let scale = match a.data_type() {
+            draco_core::DataType::Uint8 => 1.0 / 255.0,
+            draco_core::DataType::Uint16 => 1.0 / 65535.0,
+            _ => 1.0,
+        };
+        let nc = (a.num_components() as usize).max(1);
+        a.read_f32s(np, nc)
+            .chunks_exact(nc)
+            .map(|c| [c[0] * scale, c[1.min(nc - 1)] * scale, c[2.min(nc - 1)] * scale])
+            .collect()
+    });
+    let tris = mesh.faces().iter().map(|f| [f[0].0, f[1].0, f[2].0]).collect();
+    Ok(Prim { positions, uv, colors, tris })
+}
+
 /// Écrit un GLB. Le glTF ne connaît que les triangles : les quads sont coupés en deux
 /// le long d'une diagonale (dans Blender, « Triangles en quadrilatères » / Alt+J les recompose).
 pub fn save_glb(path: &Path, mesh: &PolyMesh) -> Result<()> {
-    let tri = mesh.triangulate();
     let mut bin: Vec<u8> = Vec::new();
-    for p in &tri.positions {
-        for c in [p.x, p.y, p.z] {
-            bin.extend_from_slice(&(c as f32).to_le_bytes());
+    let mut views: Vec<serde_json::Value> = Vec::new();
+    let mut accessors: Vec<serde_json::Value> = Vec::new();
+    // Ajoute un bloc de données au tampon binaire et renvoie l'indice de sa vue.
+    let mut push_view = |bin: &mut Vec<u8>, data: &[u8], target: Option<u32>| -> usize {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let mut v = serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": data.len()});
+        if let Some(t) = target {
+            v["target"] = t.into();
+        }
+        bin.extend_from_slice(data);
+        views.push(v);
+        views.len() - 1
+    };
+    let f32s = |v: &mut Vec<u8>, xs: &[f32]| xs.iter().for_each(|x| v.extend_from_slice(&x.to_le_bytes()));
+
+    let mut primitives = Vec::new();
+    let mut materials = Vec::new();
+    let mut textures = Vec::new();
+    let mut images = Vec::new();
+    match super::textured(mesh) {
+        None => {
+            let tri = mesh.triangulate();
+            let mut pos = Vec::new();
+            for p in &tri.positions {
+                f32s(&mut pos, &[p.x as f32, p.y as f32, p.z as f32]);
+            }
+            let idx: Vec<u8> = tri.tris.iter().flatten().flat_map(|i| i.to_le_bytes()).collect();
+            let (lo, hi) = bbox(&tri.positions);
+            let pv = push_view(&mut bin, &pos, Some(34962));
+            let iv = push_view(&mut bin, &idx, Some(34963));
+            accessors.push(serde_json::json!({"bufferView": pv, "componentType": 5126, "count": tri.positions.len(), "type": "VEC3",
+                "min": [lo.x as f32, lo.y as f32, lo.z as f32], "max": [hi.x as f32, hi.y as f32, hi.z as f32]}));
+            accessors.push(serde_json::json!({"bufferView": iv, "componentType": 5125, "count": tri.tris.len() * 3, "type": "SCALAR"}));
+            primitives.push(serde_json::json!({"attributes": {"POSITION": 0}, "indices": 1, "mode": 4}));
+        }
+        Some(t) => {
+            let normals = mesh.vertex_normals();
+            // Un sommet glTF = (position, UV) : on duplique les sommets sur les coutures UV.
+            for (mi, m) in t.materials.iter().enumerate() {
+                let mut ids: crate::math::HashMap<(u32, [u32; 2]), u32> = Default::default();
+                let (mut pos, mut nor, mut uv, mut idx) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                let mut count = 0u32;
+                let mut n_idx = 0usize;
+                for (fi, f) in mesh.faces.iter().enumerate() {
+                    if t.face_material[fi] as usize != mi {
+                        continue;
+                    }
+                    let corner: Vec<u32> = f
+                        .iter()
+                        .zip(&t.uv[fi])
+                        .map(|(&v, q)| {
+                            *ids.entry((v, [q[0].to_bits(), q[1].to_bits()])).or_insert_with(|| {
+                                let p = mesh.positions[v as usize];
+                                let p = [p.x as f32, p.y as f32, p.z as f32];
+                                for d in 0..3 {
+                                    lo[d] = lo[d].min(p[d]);
+                                    hi[d] = hi[d].max(p[d]);
+                                }
+                                let n = normals[v as usize];
+                                f32s(&mut pos, &p);
+                                f32s(&mut nor, &[n.x as f32, n.y as f32, n.z as f32]);
+                                // glTF : v = 0 en haut de l'image.
+                                f32s(&mut uv, &[q[0], 1.0 - q[1]]);
+                                count += 1;
+                                count - 1
+                            })
+                        })
+                        .collect();
+                    for k in 1..corner.len().saturating_sub(1) {
+                        for i in [corner[0], corner[k], corner[k + 1]] {
+                            idx.extend_from_slice(&i.to_le_bytes());
+                        }
+                        n_idx += 3;
+                    }
+                }
+                if n_idx == 0 {
+                    continue;
+                }
+                let a = accessors.len();
+                let pv = push_view(&mut bin, &pos, Some(34962));
+                accessors.push(serde_json::json!({"bufferView": pv, "componentType": 5126, "count": count, "type": "VEC3", "min": lo, "max": hi}));
+                let nv = push_view(&mut bin, &nor, Some(34962));
+                accessors
+                    .push(serde_json::json!({"bufferView": nv, "componentType": 5126, "count": count, "type": "VEC3"}));
+                let uvv = push_view(&mut bin, &uv, Some(34962));
+                accessors.push(
+                    serde_json::json!({"bufferView": uvv, "componentType": 5126, "count": count, "type": "VEC2"}),
+                );
+                let iv = push_view(&mut bin, &idx, Some(34963));
+                accessors.push(
+                    serde_json::json!({"bufferView": iv, "componentType": 5125, "count": n_idx, "type": "SCALAR"}),
+                );
+
+                let mut pbr =
+                    serde_json::json!({"baseColorFactor": m.color, "metallicFactor": 0.0, "roughnessFactor": 1.0});
+                let mut mat = serde_json::json!({"name": m.name, "doubleSided": false});
+                let mut add_image = |img: &crate::mesh::Image, bin: &mut Vec<u8>| -> Result<usize> {
+                    let png = crate::texture::encode_png(img)?;
+                    let v = push_view(bin, &png, None);
+                    images.push(serde_json::json!({"bufferView": v, "mimeType": "image/png"}));
+                    textures.push(serde_json::json!({"sampler": 0, "source": images.len() - 1}));
+                    Ok(textures.len() - 1)
+                };
+                if let Some(img) = &m.texture {
+                    pbr["baseColorTexture"] = serde_json::json!({"index": add_image(img, &mut bin)?});
+                }
+                if let Some(img) = &m.normal_map {
+                    mat["normalTexture"] = serde_json::json!({"index": add_image(img, &mut bin)?});
+                }
+                mat["pbrMetallicRoughness"] = pbr;
+                materials.push(mat);
+                primitives.push(serde_json::json!({
+                    "attributes": {"POSITION": a, "NORMAL": a + 1, "TEXCOORD_0": a + 2},
+                    "indices": a + 3, "mode": 4, "material": materials.len() - 1
+                }));
+            }
         }
     }
-    let pos_len = bin.len();
-    for t in &tri.tris {
-        for &i in t {
-            bin.extend_from_slice(&i.to_le_bytes());
-        }
-    }
-    let idx_len = bin.len() - pos_len;
     while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }
-    let (lo, hi) = bbox(&tri.positions);
-    let json = serde_json::json!({
+    let mut json = serde_json::json!({
         "asset": {"version": "2.0", "generator": "remesh"},
         "scene": 0,
         "scenes": [{"nodes": [0]}],
         "nodes": [{"mesh": 0, "name": "remesh"}],
-        "meshes": [{"name": "remesh", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "mode": 4}]}],
-        "accessors": [
-            {"bufferView": 0, "componentType": 5126, "count": tri.positions.len(), "type": "VEC3",
-             "min": [lo.x as f32, lo.y as f32, lo.z as f32], "max": [hi.x as f32, hi.y as f32, hi.z as f32]},
-            {"bufferView": 1, "componentType": 5125, "count": tri.tris.len() * 3, "type": "SCALAR"}
-        ],
-        "bufferViews": [
-            {"buffer": 0, "byteOffset": 0, "byteLength": pos_len, "target": 34962},
-            {"buffer": 0, "byteOffset": pos_len, "byteLength": idx_len, "target": 34963}
-        ],
+        "meshes": [{"name": "remesh", "primitives": primitives}],
+        "accessors": accessors,
+        "bufferViews": views,
         "buffers": [{"byteLength": bin.len()}]
     });
+    if !materials.is_empty() {
+        json["materials"] = materials.into();
+    }
+    if !images.is_empty() {
+        json["images"] = images.into();
+        json["textures"] = textures.into();
+        // Filtrage linéaire + mipmaps, répétition.
+        json["samplers"] = serde_json::json!([{"magFilter": 9729, "minFilter": 9987}]);
+    }
     let mut js = serde_json::to_vec(&json)?;
     while !js.len().is_multiple_of(4) {
         js.push(b' ');
     }
     let total = 12 + 8 + js.len() + 8 + bin.len();
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut f = std::io::BufWriter::new(
+        std::fs::File::create(path).with_context(|| format!("impossible de créer {}", file_name(path)))?,
+    );
     f.write_all(b"glTF")?;
     f.write_all(&2u32.to_le_bytes())?;
     f.write_all(&(total as u32).to_le_bytes())?;

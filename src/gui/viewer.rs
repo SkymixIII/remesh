@@ -3,16 +3,31 @@
 use eframe::egui;
 use eframe::glow::{self, HasContext};
 use remesh::math::{Vec3, edge_key};
-use remesh::mesh::PolyMesh;
+use remesh::mesh::{Image, PolyMesh};
 use std::sync::{Arc, Mutex};
+
+/// Nombre de flottants par sommet : position (3), normale (3), UV (2), couleur (3).
+const STRIDE: usize = 11;
+
+/// Un lot de triangles dessinés avec la même texture.
+#[derive(Clone, Copy)]
+struct Batch {
+    first: i32,
+    count: i32,
+    texture: Option<usize>,
+}
 
 /// Données prêtes à envoyer à la carte graphique.
 struct GpuData {
-    /// Triangles : position (3) + normale (3) par sommet.
     tris: Vec<f32>,
     /// Arêtes : position (3) par extrémité.
     lines: Vec<f32>,
+    batches: Vec<Batch>,
+    textures: Vec<Arc<Image>>,
 }
+
+/// Plus grande texture envoyée à la carte graphique (l'aperçu n'a pas besoin de plus).
+const MAX_PREVIEW_TEXTURE: u32 = 4096;
 
 /// Convertit un maillage en données d'affichage, ramené dans une sphère de rayon 1.
 fn build_gpu_data(m: &PolyMesh) -> GpuData {
@@ -20,10 +35,31 @@ fn build_gpu_data(m: &PolyMesh) -> GpuData {
     let center = (lo + hi) * 0.5;
     let radius = ((hi - lo).norm() * 0.5).max(1e-12);
     let p = |i: u32| (m.positions[i as usize] - center) / radius;
-    let mut tris = Vec::with_capacity(m.faces.len() * 2 * 18);
+    let look = &m.look;
+    let has_uv = look.face_uv.len() == m.faces.len();
+    let has_vc = look.vertex_colors.len() == m.positions.len();
+    let n_mat = look.materials.len().max(1);
+    // Textures : une par matériau texturé.
+    let mut textures = Vec::new();
+    let tex_of: Vec<Option<usize>> = (0..n_mat)
+        .map(|i| {
+            let t = look.materials.get(i)?.texture.as_ref().filter(|_| has_uv)?;
+            let t = if t.width().max(t.height()) > MAX_PREVIEW_TEXTURE {
+                let s = MAX_PREVIEW_TEXTURE as f32 / t.width().max(t.height()) as f32;
+                let (w, h) = ((t.width() as f32 * s) as u32, (t.height() as f32 * s) as u32);
+                Arc::new(image::imageops::resize(&**t, w.max(1), h.max(1), image::imageops::FilterType::Triangle))
+            } else {
+                t.clone()
+            };
+            textures.push(t);
+            Some(textures.len() - 1)
+        })
+        .collect();
+    let srgb = |c: f32| remesh::texture::to_srgb(c);
+    let mut per_mat: Vec<Vec<f32>> = vec![Vec::new(); n_mat];
     let mut seen = remesh::math::HashSet::default();
     let mut lines = Vec::new();
-    for f in &m.faces {
+    for (fi, f) in m.faces.iter().enumerate() {
         let k = f.len();
         if k < 3 {
             continue;
@@ -33,10 +69,34 @@ fn build_gpu_data(m: &PolyMesh) -> GpuData {
             n += p(f[e]).cross(p(f[(e + 1) % k]));
         }
         let n = n.normalized();
+        let mi = (look.face_material.get(fi).copied().unwrap_or(0) as usize).min(n_mat - 1);
+        let mc = look.materials.get(mi).map(|m| m.color).unwrap_or([1.0; 4]);
+        let fuv = if has_uv && look.face_uv[fi].len() == k { Some(&look.face_uv[fi]) } else { None };
+        let out = &mut per_mat[mi];
         for t in 1..k - 1 {
-            for v in [f[0], f[t], f[t + 1]] {
+            for c in [0, t, t + 1] {
+                let v = f[c];
                 let q = p(v);
-                tris.extend_from_slice(&[q.x as f32, q.y as f32, q.z as f32, n.x as f32, n.y as f32, n.z as f32]);
+                let uv = fuv.map(|u| u[c]).unwrap_or([0.0, 0.0]);
+                let mut col = [mc[0], mc[1], mc[2]];
+                if has_vc {
+                    for (c, vc) in col.iter_mut().zip(look.vertex_colors[v as usize]) {
+                        *c *= vc;
+                    }
+                }
+                out.extend_from_slice(&[
+                    q.x as f32,
+                    q.y as f32,
+                    q.z as f32,
+                    n.x as f32,
+                    n.y as f32,
+                    n.z as f32,
+                    uv[0],
+                    1.0 - uv[1],
+                    srgb(col[0]),
+                    srgb(col[1]),
+                    srgb(col[2]),
+                ]);
             }
         }
         for e in 0..k {
@@ -49,7 +109,17 @@ fn build_gpu_data(m: &PolyMesh) -> GpuData {
             }
         }
     }
-    GpuData { tris, lines }
+    let mut tris = Vec::with_capacity(per_mat.iter().map(Vec::len).sum());
+    let mut batches = Vec::new();
+    for (mi, d) in per_mat.into_iter().enumerate() {
+        if d.is_empty() {
+            continue;
+        }
+        let first = (tris.len() / STRIDE) as i32;
+        tris.extend_from_slice(&d);
+        batches.push(Batch { first, count: (d.len() / STRIDE) as i32, texture: tex_of[mi] });
+    }
+    GpuData { tris, lines, batches, textures }
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +213,8 @@ struct Gl {
     line_vbo: glow::Buffer,
     tri_count: i32,
     line_count: i32,
+    batches: Vec<Batch>,
+    textures: Vec<glow::Texture>,
 }
 
 #[derive(Default)]
@@ -157,23 +229,39 @@ pub struct Viewer {
     shared: Arc<Mutex<Shared>>,
     pub camera: Camera,
     pub wireframe: bool,
+    /// Afficher les couleurs / textures (sinon : gris uniforme).
+    pub show_color: bool,
     has_mesh: bool,
+    has_color: bool,
 }
 
 impl Default for Viewer {
     fn default() -> Self {
-        Viewer { shared: Arc::default(), camera: Camera::default(), wireframe: true, has_mesh: false }
+        Viewer {
+            shared: Arc::default(),
+            camera: Camera::default(),
+            wireframe: true,
+            show_color: true,
+            has_mesh: false,
+            has_color: false,
+        }
     }
 }
 
 const VS: &str = r#"
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_nrm;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec3 a_col;
 uniform mat4 u_mvp;
 uniform mat4 u_view;
 out vec3 v_nrm;
+out vec2 v_uv;
+out vec3 v_col;
 void main() {
     v_nrm = mat3(u_view) * a_nrm;
+    v_uv = a_uv;
+    v_col = a_col;
     gl_Position = u_mvp * vec4(a_pos, 1.0);
 }
 "#;
@@ -181,17 +269,27 @@ void main() {
 const FS: &str = r#"
 precision mediump float;
 in vec3 v_nrm;
+in vec2 v_uv;
+in vec3 v_col;
 uniform vec4 u_color;
 uniform int u_lit;
+uniform int u_show_color;
+uniform int u_use_tex;
+uniform sampler2D u_tex;
 out vec4 o_color;
 void main() {
     if (u_lit == 0) { o_color = u_color; return; }
+    vec3 base = u_color.rgb;
+    if (u_show_color == 1) {
+        base = v_col;
+        if (u_use_tex == 1) base *= texture(u_tex, v_uv).rgb;
+    }
     vec3 n = normalize(v_nrm);
     if (!gl_FrontFacing) n = -n;
     float key = max(dot(n, normalize(vec3(0.45, 0.65, 0.6))), 0.0);
     float fill = max(dot(n, normalize(vec3(-0.7, -0.1, 0.4))), 0.0) * 0.3;
     float rim = pow(1.0 - max(n.z, 0.0), 3.0) * 0.18;
-    vec3 c = u_color.rgb * (0.10 + 0.85 * key + fill) + vec3(rim);
+    vec3 c = base * (0.10 + 0.85 * key + fill) + vec3(rim);
     if (!gl_FrontFacing) c *= vec3(0.75, 0.55, 0.55);
     o_color = vec4(c, 1.0);
 }
@@ -225,9 +323,11 @@ unsafe fn create_gl(gl: &glow::Context) -> Result<Gl, String> {
         gl.bind_vertex_array(Some(tri_vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(tri_vbo));
         gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
-        gl.enable_vertex_attrib_array(1);
-        gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
+        let stride = (STRIDE * 4) as i32;
+        for (loc, size, offset) in [(0, 3, 0), (1, 3, 12), (2, 2, 24), (3, 3, 32)] {
+            gl.enable_vertex_attrib_array(loc);
+            gl.vertex_attrib_pointer_f32(loc, size, glow::FLOAT, false, stride, offset);
+        }
         let line_vao = gl.create_vertex_array()?;
         let line_vbo = gl.create_buffer()?;
         gl.bind_vertex_array(Some(line_vao));
@@ -235,7 +335,17 @@ unsafe fn create_gl(gl: &glow::Context) -> Result<Gl, String> {
         gl.enable_vertex_attrib_array(0);
         gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 12, 0);
         gl.bind_vertex_array(None);
-        Ok(Gl { program, tri_vao, tri_vbo, line_vao, line_vbo, tri_count: 0, line_count: 0 })
+        Ok(Gl {
+            program,
+            tri_vao,
+            tri_vbo,
+            line_vao,
+            line_vbo,
+            tri_count: 0,
+            line_count: 0,
+            batches: Vec::new(),
+            textures: Vec::new(),
+        })
     }
 }
 
@@ -247,8 +357,14 @@ impl Viewer {
     /// Remplace le maillage affiché.
     pub fn set_mesh(&mut self, mesh: Option<&PolyMesh>) {
         let mut s = self.shared.lock().unwrap();
-        s.pending = Some(mesh.map(build_gpu_data).unwrap_or(GpuData { tris: Vec::new(), lines: Vec::new() }));
+        s.pending = Some(mesh.map(build_gpu_data).unwrap_or(GpuData {
+            tris: Vec::new(),
+            lines: Vec::new(),
+            batches: Vec::new(),
+            textures: Vec::new(),
+        }));
         self.has_mesh = mesh.is_some();
+        self.has_color = mesh.is_some_and(|m| m.look.has_color());
     }
 
     pub fn reset_camera(&mut self) {
@@ -304,6 +420,7 @@ impl Viewer {
         let view = self.camera.view();
         let mvp = mul(&self.camera.proj(aspect), &view);
         let wire = self.wireframe;
+        let show_color = self.show_color && self.has_color;
         let shared = self.shared.clone();
         let cb = eframe::egui_glow::CallbackFn::new(move |_info, painter| {
             let gl = painter.gl();
@@ -322,8 +439,39 @@ impl Viewer {
                     gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&data.tris), glow::STATIC_DRAW);
                     gl.bind_buffer(glow::ARRAY_BUFFER, Some(g.line_vbo));
                     gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&data.lines), glow::STATIC_DRAW);
-                    g.tri_count = (data.tris.len() / 6) as i32;
+                    g.tri_count = (data.tris.len() / STRIDE) as i32;
                     g.line_count = (data.lines.len() / 3) as i32;
+                    for t in g.textures.drain(..) {
+                        gl.delete_texture(t);
+                    }
+                    for img in &data.textures {
+                        let Ok(t) = gl.create_texture() else { continue };
+                        gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                        gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            glow::RGBA8 as i32,
+                            img.width() as i32,
+                            img.height() as i32,
+                            0,
+                            glow::RGBA,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(img.as_raw())),
+                        );
+                        gl.generate_mipmap(glow::TEXTURE_2D);
+                        gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_MIN_FILTER,
+                            glow::LINEAR_MIPMAP_LINEAR as i32,
+                        );
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
+                        g.textures.push(t);
+                    }
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    g.batches = data.batches;
                 }
                 if g.tri_count == 0 {
                     return;
@@ -344,8 +492,17 @@ impl Viewer {
                 gl.disable(glow::BLEND);
                 gl.uniform_1_i32(loc("u_lit").as_ref(), 1);
                 gl.uniform_4_f32(loc("u_color").as_ref(), 0.78, 0.78, 0.80, 1.0);
+                gl.uniform_1_i32(loc("u_show_color").as_ref(), show_color as i32);
+                gl.uniform_1_i32(loc("u_tex").as_ref(), 0);
+                gl.active_texture(glow::TEXTURE0);
                 gl.bind_vertex_array(Some(g.tri_vao));
-                gl.draw_arrays(glow::TRIANGLES, 0, g.tri_count);
+                for b in &g.batches {
+                    let tex = b.texture.and_then(|i| g.textures.get(i)).copied();
+                    gl.uniform_1_i32(loc("u_use_tex").as_ref(), tex.is_some() as i32);
+                    gl.bind_texture(glow::TEXTURE_2D, tex);
+                    gl.draw_arrays(glow::TRIANGLES, b.first, b.count);
+                }
+                gl.bind_texture(glow::TEXTURE_2D, None);
                 gl.disable(glow::POLYGON_OFFSET_FILL);
                 // Fil de fer par-dessus.
                 if wire && g.line_count > 0 {
@@ -397,5 +554,10 @@ impl Viewer {
 
     pub fn has_mesh(&self) -> bool {
         self.has_mesh
+    }
+
+    /// Vrai si le maillage affiché porte des couleurs ou une texture.
+    pub fn has_color(&self) -> bool {
+        self.has_color
     }
 }

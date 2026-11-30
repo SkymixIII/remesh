@@ -79,7 +79,8 @@ struct App {
     auto_screenshot: Option<(PathBuf, u32)>,
 }
 
-const STEPS: [&str; 6] = ["Nettoyage", "Raffinement", "Hiérarchie", "Orientation", "Position", "Extraction"];
+const STEPS: [&str; 7] =
+    ["Nettoyage", "Raffinement", "Hiérarchie", "Orientation", "Position", "Extraction", "Textures"];
 
 impl App {
     fn new(ctx: egui::Context) -> Self {
@@ -164,21 +165,36 @@ impl App {
         let Some(result) = self.result.clone() else { return };
         let stem =
             self.input_path.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("mesh").to_string();
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("Exporter le maillage")
-            .set_file_name(format!("{stem}_remesh.obj"))
-            .add_filter("OBJ (conseillé pour Blender)", &["obj"])
-            .add_filter("FBX", &["fbx"])
-            .add_filter("GLB (triangles)", &["glb"]);
+        // Avec textures, le FBX garde les quads et branche tout seul couleur + normales dans Blender.
+        let textured = result.look.materials.iter().any(|m| m.texture.is_some());
+        let ext = if textured { "fbx" } else { "obj" };
+        let mut dlg =
+            rfd::FileDialog::new().set_title("Exporter le maillage").set_file_name(format!("{stem}_remesh.{ext}"));
+        dlg = if textured {
+            dlg.add_filter("FBX (quads + textures, conseillé)", &["fbx"])
+                .add_filter("OBJ + MTL (quads, couleur seulement)", &["obj"])
+                .add_filter("GLB (textures intégrées, triangles)", &["glb"])
+        } else {
+            dlg.add_filter("OBJ (conseillé pour Blender)", &["obj"])
+                .add_filter("FBX", &["fbx"])
+                .add_filter("GLB (triangles)", &["glb"])
+        };
         if let Some(dir) = self.input_path.as_ref().and_then(|p| p.parent()) {
             dlg = dlg.set_directory(dir);
         }
         if let Some(mut p) = dlg.save_file() {
             if p.extension().is_none() {
-                p.set_extension("obj");
+                p.set_extension(ext);
             }
             match io::save(&p, &result) {
-                Ok(()) => self.status = (format!("Exporté : {}", p.display()), OK),
+                Ok(()) => {
+                    let extra = if textured && !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb")) {
+                        " (+ textures PNG à côté : garde-les dans le même dossier)"
+                    } else {
+                        ""
+                    };
+                    self.status = (format!("Exporté : {}{extra}", p.display()), OK)
+                }
                 Err(e) => self.status = (format!("Échec de l'export : {e:#}"), ERR),
             }
         }
@@ -212,7 +228,9 @@ impl App {
                 }
                 Msg::Log(s) => {
                     if let Some(i) = STEPS.iter().position(|st| s.starts_with(st)) {
-                        self.progress = (i + 1) as f32 / STEPS.len() as f32;
+                        let textured = self.opts.textures && self.input.as_ref().is_some_and(|m| m.look.has_color());
+                        let n = if textured { STEPS.len() } else { STEPS.len() - 1 };
+                        self.progress = ((i + 1) as f32 / n as f32).min(1.0);
                     }
                     self.log.push(s);
                 }
@@ -367,6 +385,33 @@ impl App {
                 });
             });
 
+            section(ui, "Textures", true, |ui| {
+                let has = self.input.as_ref().map(|m| m.look.has_color());
+                match has {
+                    None => ui.label(RichText::new("Ouvre un scan pour savoir s'il a une texture.").color(TEXT_WEAK)),
+                    Some(true) => ui.label(RichText::new("Couleurs trouvées dans le scan").color(OK)),
+                    Some(false) => {
+                        ui.label(RichText::new("Ce scan n'a pas de couleur : rien à transférer.").color(TEXT_WEAK))
+                    }
+                };
+                ui.add_enabled_ui(has != Some(false), |ui| {
+                    ui.checkbox(&mut self.opts.textures, "Transférer la texture sur le résultat").on_hover_text(
+                        "Déplie le nouveau maillage (UV) et y recopie la couleur du scan d'origine (bake)",
+                    );
+                    ui.add_enabled_ui(self.opts.textures, |ui| {
+                        ui.label("Taille de la texture");
+                        ui.horizontal(|ui| {
+                            for (n, label) in [(1024, "1K"), (2048, "2K"), (4096, "4K")] {
+                                ui.selectable_value(&mut self.opts.texture_size, n, label)
+                                    .on_hover_text(format!("{n} x {n} pixels"));
+                            }
+                        });
+                        ui.checkbox(&mut self.opts.normal_map, "Carte de normales (détails fins)")
+                            .on_hover_text("Garde l'aspect des petits reliefs du scan perdus au remaillage");
+                    });
+                });
+            });
+
             section(ui, "Avancé", false, |ui| {
                 ui.label("Lissage des normales (scans bruités)");
                 ui.add(egui::Slider::new(&mut self.opts.normal_smoothing, 0..=10));
@@ -443,6 +488,10 @@ impl App {
                     });
                     ui.separator();
                     ui.toggle_value(&mut self.viewer.wireframe, "Fil de fer");
+                    ui.add_enabled_ui(self.viewer.has_color(), |ui| {
+                        ui.toggle_value(&mut self.viewer.show_color, "Couleurs")
+                            .on_hover_text("Afficher la texture / les couleurs du maillage");
+                    });
                     if ui.button("Recentrer").clicked() {
                         self.viewer.reset_camera();
                     }

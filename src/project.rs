@@ -61,13 +61,20 @@ impl<'a> TriGrid<'a> {
 
     /// Point de la surface le plus proche de `p`.
     pub fn closest(&self, p: Vec3) -> Vec3 {
+        self.closest_tri(p, None).map(|x| x.1).unwrap_or(p)
+    }
+
+    /// Triangle et point de la surface les plus proches de `p`. Avec `facing`, on ignore
+    /// les triangles tournés dans l'autre sens (utile pour ne pas « traverser » une
+    /// paroi fine, comme une oreille).
+    pub fn closest_tri(&self, p: Vec3, facing: Option<Vec3>) -> Option<(u32, Vec3)> {
         let r = (p - self.lo) / self.cell;
         let c = [
             (r.x.floor() as i64).clamp(0, self.dims[0] - 1),
             (r.y.floor() as i64).clamp(0, self.dims[1] - 1),
             (r.z.floor() as i64).clamp(0, self.dims[2] - 1),
         ];
-        let mut best = (f64::INFINITY, p);
+        let mut best: (f64, Option<(u32, Vec3)>) = (f64::INFINITY, None);
         let maxr = *self.dims.iter().max().unwrap();
         for ring in 0..=maxr {
             for x in (c[0] - ring).max(0)..=(c[0] + ring).min(self.dims[0] - 1) {
@@ -80,22 +87,38 @@ impl<'a> TriGrid<'a> {
                         let ci = ((x * self.dims[1] + y) * self.dims[2] + z) as usize;
                         for &ti in &self.items[self.start[ci] as usize..self.start[ci + 1] as usize] {
                             let t = self.mesh.tris[ti as usize];
-                            let q = closest_on_triangle(
-                                p,
+                            let (a, b, cc) = (
                                 self.mesh.positions[t[0] as usize],
                                 self.mesh.positions[t[1] as usize],
                                 self.mesh.positions[t[2] as usize],
                             );
+                            if let Some(n) = facing
+                                && (b - a).cross(cc - a).dot(n) < 0.0
+                            {
+                                continue;
+                            }
+                            let q = closest_on_triangle(p, a, b, cc);
                             let d = (q - p).norm2();
                             if d < best.0 {
-                                best = (d, q);
+                                best = (d, Some((ti, q)));
                             }
                         }
                     }
                 }
             }
-            // Toute cellule de l'anneau suivant est à au moins ring * cell de p.
-            let lim = ring as f64 * self.cell;
+            // Les cellules pas encore visitées sont hors du cube exploré : elles sont au moins
+            // à la distance entre p et la face la plus proche de ce cube.
+            let mut lim = f64::INFINITY;
+            for (d, rd) in [r.x, r.y, r.z].into_iter().enumerate() {
+                let (a, b) = ((c[d] - ring) as f64, (c[d] + ring + 1) as f64);
+                if c[d] - ring > 0 {
+                    lim = lim.min(rd - a);
+                }
+                if c[d] + ring + 1 < self.dims[d] {
+                    lim = lim.min(b - rd);
+                }
+            }
+            let lim = lim.max(0.0) * self.cell;
             if best.0 <= lim * lim {
                 break;
             }
