@@ -1,0 +1,116 @@
+//! remesh : remaillage en quads de scans 3D (OBJ, GLB/glTF, FBX).
+
+use anyhow::Result;
+use clap::Parser;
+use remesh::{Options, io, remesh};
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// Remaillage en quads (quad remesh) de scans 3D, pour Blender.
+#[derive(Parser, Debug)]
+#[command(version, about, long_about = None)]
+struct Args {
+    /// Fichier d'entrée (.obj, .glb, .gltf, .fbx)
+    input: PathBuf,
+
+    /// Fichier de sortie (.obj conseillé pour Blender, .fbx ou .glb).
+    /// Par défaut : <entrée>_remesh.obj
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+
+    /// Nombre de faces visé (approximatif)
+    #[arg(short, long, default_value_t = 5000)]
+    faces: usize,
+
+    /// Garde quelques triangles/pentagones au lieu de produire 100 % de quads
+    /// (topologie un peu plus fidèle, faces plus grandes)
+    #[arg(long)]
+    quad_dominant: bool,
+
+    /// Nombre d'itérations de lissage des champs à chaque niveau
+    #[arg(long, default_value_t = 8)]
+    iterations: usize,
+
+    /// Itérations de lissage + recollage sur la surface après extraction
+    #[arg(long, default_value_t = 5)]
+    relax: usize,
+
+    /// Lissage des normales (utile pour les scans bruités ; 0 pour désactiver)
+    #[arg(long, default_value_t = 3)]
+    normal_smoothing: usize,
+
+    /// Désactive le nettoyage du maillage d'entrée
+    #[arg(long)]
+    no_clean: bool,
+
+    /// Distance de fusion des sommets (fraction de la taille de l'objet)
+    #[arg(long, default_value_t = 1e-6)]
+    weld: f64,
+
+    /// Supprime les morceaux isolés plus petits que cette fraction du maillage
+    #[arg(long, default_value_t = 0.01)]
+    min_component: f64,
+
+    /// Graine aléatoire (même graine = même résultat)
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+
+    /// Nombre de threads (0 = tous les cœurs)
+    #[arg(short = 'j', long, default_value_t = 0)]
+    threads: usize,
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("Erreur : {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let args = Args::parse();
+    if args.threads > 0 {
+        rayon::ThreadPoolBuilder::new().num_threads(args.threads).build_global().ok();
+    }
+    let t_all = Instant::now();
+    let output = args.output.clone().unwrap_or_else(|| {
+        let stem = args.input.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
+        args.input.with_file_name(format!("{stem}_remesh.obj"))
+    });
+
+    let t = Instant::now();
+    let input = io::load(&args.input)?;
+    println!(
+        "Lecture      : {} sommets, {} faces ({:.2} s)",
+        input.positions.len(),
+        input.faces.len(),
+        t.elapsed().as_secs_f64()
+    );
+
+    let opts = Options {
+        faces: args.faces,
+        quad_dominant: args.quad_dominant,
+        iterations: args.iterations,
+        relax: args.relax,
+        normal_smoothing: args.normal_smoothing,
+        clean: !args.no_clean,
+        weld: args.weld,
+        min_component: args.min_component,
+        seed: args.seed,
+    };
+    let out = remesh(&input, &opts, &|msg| println!("{msg}"))?;
+
+    io::save(&output, &out)?;
+    let (t3, q4, o) = out.face_stats();
+    println!(
+        "Résultat     : {} sommets, {} faces ({} quads, {} triangles, {} autres) -> {}",
+        out.positions.len(),
+        out.faces.len(),
+        q4,
+        t3,
+        o,
+        output.display()
+    );
+    println!("Temps total  : {:.2} s", t_all.elapsed().as_secs_f64());
+    Ok(())
+}

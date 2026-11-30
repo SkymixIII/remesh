@@ -1,0 +1,6 @@
+/target
+*.obj
+*.glb
+*.gltf
+*.fbx
+!docs/**
