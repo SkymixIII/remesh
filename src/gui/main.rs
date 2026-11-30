@@ -276,18 +276,8 @@ impl App {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_centered(|ui| {
-            if let Some((what, t0)) = &self.busy {
-                ui.spinner();
-                ui.label(format!("{what} {:.1} s", t0.elapsed().as_secs_f32()));
-                ui.add(egui::ProgressBar::new(self.progress).desired_width(180.0).desired_height(10.0));
-                if let Some(l) = self.log.last() {
-                    ui.label(RichText::new(l.split(':').next().unwrap_or("").trim()).color(TEXT_WEAK));
-                }
-            } else {
-                ui.label(RichText::new(&self.status.0).color(self.status.1));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.available_width() > 900.0 {
                 ui.label(
                     RichText::new(
                         "Glisser : tourner · Clic droit : déplacer · Molette : zoom · Double-clic : recentrer",
@@ -295,6 +285,21 @@ impl App {
                     .color(TEXT_WEAK)
                     .small(),
                 );
+                ui.add_space(16.0);
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if let Some((what, t0)) = &self.busy {
+                    ui.spinner();
+                    ui.label(format!("{what} {:.1} s", t0.elapsed().as_secs_f32()));
+                    ui.add(egui::ProgressBar::new(self.progress).desired_width(180.0).desired_height(10.0));
+                    if let Some(l) = self.log.last() {
+                        ui.label(RichText::new(l.split(':').next().unwrap_or("").trim()).color(TEXT_WEAK));
+                    }
+                } else {
+                    // Une seule ligne, coupée si trop longue ; le texte complet s'affiche au survol.
+                    ui.add(egui::Label::new(RichText::new(&self.status.0).color(self.status.1)).truncate())
+                        .on_hover_text(&self.status.0);
+                }
             });
         });
     }
@@ -444,6 +449,36 @@ impl App {
                 });
             });
 
+        if self.status.1 == ERR && self.busy.is_none() {
+            let w = (rect.width() - 80.0).min(640.0);
+            let card =
+                egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 90.0), egui::vec2(w, 10.0));
+            let mut child =
+                ui.new_child(egui::UiBuilder::new().max_rect(card).layout(egui::Layout::top_down(egui::Align::Min)));
+            let mut close = false;
+            egui::Frame::new()
+                .fill(Color32::from_rgb(0x3a, 0x22, 0x24))
+                .stroke(egui::Stroke::new(1.0, ERR))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::same(10))
+                .show(&mut child, |ui| {
+                    ui.set_width(w - 20.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Impossible de continuer").strong().color(ERR));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            close = ui.small_button("Fermer").clicked();
+                        });
+                    });
+                    let msg = self.status.0.trim_start_matches("Erreur : ");
+                    let mut chars = msg.chars();
+                    let msg =
+                        chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default();
+                    ui.add(egui::Label::new(msg).wrap());
+                });
+            if close {
+                self.status = (String::new(), TEXT_WEAK);
+            }
+        }
         if !self.viewer.has_mesh() {
             ui.painter().text(
                 rect.center(),
@@ -490,7 +525,7 @@ impl App {
     /// Outil de développement : capture d'écran automatique (variable REMESH_GUI_SCREENSHOT).
     fn auto_screenshot(&mut self, ctx: &egui::Context) {
         let Some((path, frames)) = &mut self.auto_screenshot else { return };
-        if self.result.is_none() || self.busy.is_some() {
+        if (self.result.is_none() && self.status.1 != ERR) || self.busy.is_some() {
             ctx.request_repaint();
             return;
         }

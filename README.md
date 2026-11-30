@@ -3,7 +3,7 @@
 Outil en ligne de commande, écrit en Rust, qui **remaille des scans 3D en quads**
 (quad remesh) pour les utiliser ensuite dans Blender.
 
-- Entrée : `.obj`, `.glb` / `.gltf`, `.fbx`
+- Entrée : `.obj`, `.glb` / `.gltf` (y compris Draco et les fichiers Sketchfab), `.fbx`
 - Sortie : `.obj` (conseillé), `.fbx` ou `.glb`
 - 100 % de quads par défaut, maillage fermé et propre (pas d'arêtes non-manifold)
 - Rapide : environ 1 s pour un scan de 100 000 triangles, environ 13 s pour 1,6 million (4 cœurs)
@@ -111,7 +111,7 @@ au plus fin, et en parallèle sur tous les cœurs. C'est ce qui rend l'outil rap
 - Les arêtes vives (objets mécaniques) ne sont pas encore suivies en priorité.
 - Les UV, couleurs et matériaux du scan ne sont pas transférés : seule la forme est remaillée
   (le *bake* des textures se fait ensuite dans Blender).
-- Les GLB compressés (Draco, meshopt) ne sont pas lus : il faut les ré-exporter sans compression.
+- Les GLB compressés avec meshopt ne sont pas lus (ceux en Draco, oui) : il faut les ré-exporter sans compression.
 - Le nombre de faces est approximatif, surtout sur un scan très bruité.
 
 ## Développement
