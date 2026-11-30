@@ -477,7 +477,7 @@ mod tests {
             "scene": 0,
             "scenes": [{"nodes": [0]}],
             "nodes": [
-                {"children": [1], "rotation": [0.70710678, 0.0, 0.0, 0.70710678], "scale": [2.0, 2.0, 2.0], "translation": [10.0, 0.0, 0.0]},
+                {"children": [1], "rotation": [std::f64::consts::FRAC_1_SQRT_2, 0.0, 0.0, std::f64::consts::FRAC_1_SQRT_2], "scale": [2.0, 2.0, 2.0], "translation": [10.0, 0.0, 0.0]},
                 {"mesh": 0}
             ],
             "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
