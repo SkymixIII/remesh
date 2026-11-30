@@ -4,7 +4,8 @@
 
 use super::file_name;
 use crate::math::Vec3;
-use crate::mesh::PolyMesh;
+use crate::mesh::{Material, PolyMesh};
+use crate::texture;
 use anyhow::{Context, Result, anyhow};
 use std::io::Write;
 use std::path::Path;
@@ -20,6 +21,12 @@ pub fn load(path: &Path) -> Result<PolyMesh> {
     let scene = ufbx::load_file(path_str, opts)
         .map_err(|e| anyhow!("impossible de lire le FBX {} : {}", file_name(path), e.description))?;
     let mut out = PolyMesh::default();
+    let base_dir = path.parent().unwrap_or(Path::new("."));
+    // Matériaux : un par matériau FBX rencontré (identifié par son id d'élément).
+    let mut mat_ids: crate::math::HashMap<u32, u32> = Default::default();
+    let mut face_uv: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut any_uv = false;
+    let mut colors: Vec<[f32; 3]> = Vec::new();
     for node in scene.nodes.iter() {
         let Some(mesh) = node.mesh.as_ref() else { continue };
         let m = &node.geometry_to_world;
@@ -35,22 +42,105 @@ pub fn load(path: &Path) -> Result<PolyMesh> {
             let c2 = Vec3::new(m.m02, m.m12, m.m22);
             c0.cross(c1).dot(c2) < 0.0
         };
-        for face in mesh.faces.iter() {
+        // Couleurs de sommets (par coin dans le FBX : on garde la dernière vue par sommet).
+        if mesh.vertex_color.exists {
+            colors.resize(out.positions.len(), [1.0; 3]);
+            for k in 0..mesh.num_indices {
+                let c = mesh.vertex_color.values[mesh.vertex_color.indices[k] as usize];
+                let v = base as usize + mesh.vertex_indices[k] as usize;
+                colors[v] =
+                    [texture::to_linear(c.x as f32), texture::to_linear(c.y as f32), texture::to_linear(c.z as f32)];
+            }
+        } else if !colors.is_empty() {
+            colors.resize(out.positions.len(), [1.0; 3]);
+        }
+        let has_uv = mesh.vertex_uv.exists;
+        any_uv |= has_uv;
+        let local_mats: Vec<u32> = mesh
+            .materials
+            .iter()
+            .map(|mat| {
+                *mat_ids.entry(mat.element.element_id).or_insert_with(|| {
+                    out.look.materials.push(read_material(mat, base_dir));
+                    (out.look.materials.len() - 1) as u32
+                })
+            })
+            .collect();
+        for (fi, face) in mesh.faces.iter().enumerate() {
             if face.num_indices < 3 {
                 continue;
             }
-            let mut f: Vec<u32> =
-                (0..face.num_indices).map(|k| mesh.vertex_indices[(face.index_begin + k) as usize] + base).collect();
+            let ks: Vec<usize> = (0..face.num_indices).map(|k| (face.index_begin + k) as usize).collect();
+            let mut f: Vec<u32> = ks.iter().map(|&k| mesh.vertex_indices[k] + base).collect();
+            let mut uv: Vec<[f32; 2]> = ks
+                .iter()
+                .map(|&k| {
+                    if has_uv {
+                        let t = mesh.vertex_uv.values[mesh.vertex_uv.indices[k] as usize];
+                        [t.x as f32, t.y as f32]
+                    } else {
+                        [0.0, 0.0]
+                    }
+                })
+                .collect();
             if mirrored {
                 f.reverse();
+                uv.reverse();
             }
             out.faces.push(f);
+            face_uv.push(uv);
+            let mi = mesh.face_material.get(fi).and_then(|&i| local_mats.get(i as usize)).copied();
+            out.look.face_material.push(mi.unwrap_or(u32::MAX));
         }
+    }
+    // Faces sans matériau : matériau par défaut ajouté à la fin.
+    if out.look.face_material.contains(&u32::MAX) || out.look.materials.is_empty() {
+        out.look.materials.push(Material::default());
+        let d = (out.look.materials.len() - 1) as u32;
+        for m in &mut out.look.face_material {
+            if *m == u32::MAX {
+                *m = d;
+            }
+        }
+    }
+    if any_uv {
+        out.look.face_uv = face_uv;
+    }
+    if !colors.is_empty() {
+        colors.resize(out.positions.len(), [1.0; 3]);
+        out.look.vertex_colors = colors;
     }
     if out.faces.is_empty() {
         return Err(anyhow!("aucun maillage trouvé dans {}", file_name(path)));
     }
     Ok(out)
+}
+
+/// Couleur de base et texture d'un matériau FBX (texture intégrée ou fichier à côté).
+fn read_material(mat: &ufbx::Material, base_dir: &Path) -> Material {
+    let (pbr, fbx) = (&mat.pbr.base_color, &mat.fbx.diffuse_color);
+    let tex: Option<&ufbx::Texture> = pbr.texture.as_deref().or(fbx.texture.as_deref());
+    let texture = tex.and_then(|t| {
+        if !t.content.is_empty()
+            && let Some(img) = texture::decode(&t.content)
+        {
+            return Some(img);
+        }
+        [&*t.absolute_filename, &*t.relative_filename, &*t.filename]
+            .iter()
+            .filter(|n| !n.is_empty())
+            .find_map(|n| texture::load_file(base_dir, n))
+    });
+    let c = if pbr.has_value {
+        pbr.value_vec4
+    } else if fbx.has_value {
+        fbx.value_vec4
+    } else {
+        ufbx::Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+    };
+    // Avec une texture, la couleur FBX est souvent un gris par défaut : on l'ignore.
+    let color = if texture.is_some() { [1.0; 4] } else { [c.x as f32, c.y as f32, c.z as f32, 1.0] };
+    Material { name: mat.element.name.to_string(), color, texture, normal_map: None }
 }
 
 // ---------------------------------------------------------------------------
@@ -89,6 +179,13 @@ fn p_int(name: &str, v: i32) -> Node {
 }
 fn p_double(name: &str, v: f64) -> Node {
     node("P", vec![s(name), s("double"), s("Number"), s(""), Prop::F64(v)], vec![])
+}
+
+fn p_color(name: &str, c: [f64; 3]) -> Node {
+    node("P", vec![s(name), s("Color"), s(""), s("A"), Prop::F64(c[0]), Prop::F64(c[1]), Prop::F64(c[2])], vec![])
+}
+fn p_string(name: &str, v: &str) -> Node {
+    node("P", vec![s(name), s("KString"), s("XRefUrl"), s(""), s(v)], vec![])
 }
 
 fn write_props(buf: &mut Vec<u8>, props: &[Prop]) {
@@ -167,6 +264,132 @@ pub fn save(path: &Path, mesh: &PolyMesh) -> Result<()> {
     let geom_id: i64 = 1_000_001;
     let model_id: i64 = 1_000_002;
 
+    // Apparence : normales, UV, matériaux et textures (fichiers PNG à côté du .fbx).
+    let mut layers: Vec<Node> = Vec::new();
+    let mut extra_objects: Vec<Node> = Vec::new();
+    let mut extra_conns: Vec<Node> = Vec::new();
+    let (mut n_mat, mut n_tex) = (0, 0);
+    if let Some(t) = super::textured(mesh) {
+        let files = super::write_texture_files(path, t.materials)?;
+        let vn = mesh.vertex_normals();
+        let normals: Vec<f64> =
+            mesh.faces.iter().flatten().flat_map(|&v| [vn[v as usize].x, vn[v as usize].y, vn[v as usize].z]).collect();
+        let uv: Vec<f64> = t.uv.iter().flatten().flat_map(|q| [q[0] as f64, q[1] as f64]).collect();
+        let uv_index: Vec<i32> = (0..uv.len() as i32 / 2).collect();
+        let mats: Vec<i32> = t.face_material.iter().map(|&m| m as i32).collect();
+        let elem = |kind: &'static str, name: &str, mapping: &str, reference: &str, data: Vec<Node>| {
+            let mut ch = vec![
+                node("Version", vec![Prop::I32(101)], vec![]),
+                node("Name", vec![s(name)], vec![]),
+                node("MappingInformationType", vec![s(mapping)], vec![]),
+                node("ReferenceInformationType", vec![s(reference)], vec![]),
+            ];
+            ch.extend(data);
+            node(kind, vec![Prop::I32(0)], ch)
+        };
+        layers.push(elem(
+            "LayerElementNormal",
+            "",
+            "ByPolygonVertex",
+            "Direct",
+            vec![node("Normals", vec![Prop::ArrF64(normals)], vec![])],
+        ));
+        layers.push(elem(
+            "LayerElementUV",
+            "UVMap",
+            "ByPolygonVertex",
+            "IndexToDirect",
+            vec![node("UV", vec![Prop::ArrF64(uv)], vec![]), node("UVIndex", vec![Prop::ArrI32(uv_index)], vec![])],
+        ));
+        layers.push(elem(
+            "LayerElementMaterial",
+            "",
+            "ByPolygon",
+            "IndexToDirect",
+            vec![node("Materials", vec![Prop::ArrI32(mats)], vec![])],
+        ));
+        let le = |kind: &str| {
+            node(
+                "LayerElement",
+                vec![],
+                vec![node("Type", vec![s(kind)], vec![]), node("TypedIndex", vec![Prop::I32(0)], vec![])],
+            )
+        };
+        layers.push(node(
+            "Layer",
+            vec![Prop::I32(0)],
+            vec![
+                node("Version", vec![Prop::I32(100)], vec![]),
+                le("LayerElementNormal"),
+                le("LayerElementUV"),
+                le("LayerElementMaterial"),
+            ],
+        ));
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let dir = std::fs::canonicalize(dir).unwrap_or(dir.to_path_buf());
+        let mut next_id: i64 = 2_000_000;
+        for (mi, (m, tf)) in t.materials.iter().zip(&files).enumerate() {
+            let mat_id = next_id;
+            next_id += 1;
+            let c = m.color;
+            let name = if m.name.is_empty() { format!("material_{mi}") } else { m.name.clone() };
+            extra_objects.push(node(
+                "Material",
+                vec![Prop::I64(mat_id), obj_name(&name, "Material"), s("")],
+                vec![
+                    node("Version", vec![Prop::I32(102)], vec![]),
+                    node("ShadingModel", vec![s("phong")], vec![]),
+                    node("MultiLayer", vec![Prop::I32(0)], vec![]),
+                    node(
+                        "Properties70",
+                        vec![],
+                        vec![
+                            p_color("DiffuseColor", [c[0] as f64, c[1] as f64, c[2] as f64]),
+                            p_double("DiffuseFactor", 1.0),
+                            p_color("SpecularColor", [0.0; 3]),
+                            p_double("SpecularFactor", 0.0),
+                            p_double("Shininess", 2.0),
+                        ],
+                    ),
+                ],
+            ));
+            n_mat += 1;
+            extra_conns.push(node("C", vec![s("OO"), Prop::I64(mat_id), Prop::I64(model_id)], vec![]));
+            for (file, slot) in [(&tf.color, "DiffuseColor"), (&tf.normal, "NormalMap")] {
+                let Some(file) = file else { continue };
+                let (tex_id, vid_id) = (next_id, next_id + 1);
+                next_id += 2;
+                let abs = dir.join(file).to_string_lossy().into_owned();
+                extra_objects.push(node(
+                    "Video",
+                    vec![Prop::I64(vid_id), obj_name(file, "Video"), s("Clip")],
+                    vec![
+                        node("Type", vec![s("Clip")], vec![]),
+                        node("Properties70", vec![], vec![p_string("Path", &abs)]),
+                        node("UseMipMap", vec![Prop::I32(0)], vec![]),
+                        node("Filename", vec![s(&abs)], vec![]),
+                        node("RelativeFilename", vec![s(file)], vec![]),
+                    ],
+                ));
+                extra_objects.push(node(
+                    "Texture",
+                    vec![Prop::I64(tex_id), obj_name(file, "Texture"), s("")],
+                    vec![
+                        node("Type", vec![s("TextureVideoClip")], vec![]),
+                        node("Version", vec![Prop::I32(202)], vec![]),
+                        node("TextureName", vec![obj_name(file, "Texture")], vec![]),
+                        node("Media", vec![obj_name(file, "Video")], vec![]),
+                        node("FileName", vec![s(&abs)], vec![]),
+                        node("RelativeFilename", vec![s(file)], vec![]),
+                    ],
+                ));
+                n_tex += 1;
+                extra_conns.push(node("C", vec![s("OO"), Prop::I64(vid_id), Prop::I64(tex_id)], vec![]));
+                extra_conns.push(node("C", vec![s("OP"), Prop::I64(tex_id), Prop::I64(mat_id), s(slot)], vec![]));
+            }
+        }
+    }
+
     let header = node(
         "FBXHeaderExtension",
         vec![],
@@ -205,24 +428,25 @@ pub fn save(path: &Path, mesh: &PolyMesh) -> Result<()> {
         vec![],
         vec![
             node("Version", vec![Prop::I32(100)], vec![]),
-            node("Count", vec![Prop::I32(2)], vec![]),
+            node("Count", vec![Prop::I32(2 + n_mat + 2 * n_tex)], vec![]),
             node("ObjectType", vec![s("Model")], vec![node("Count", vec![Prop::I32(1)], vec![])]),
             node("ObjectType", vec![s("Geometry")], vec![node("Count", vec![Prop::I32(1)], vec![])]),
+            node("ObjectType", vec![s("Material")], vec![node("Count", vec![Prop::I32(n_mat)], vec![])]),
+            node("ObjectType", vec![s("Texture")], vec![node("Count", vec![Prop::I32(n_tex)], vec![])]),
+            node("ObjectType", vec![s("Video")], vec![node("Count", vec![Prop::I32(n_tex)], vec![])]),
         ],
     );
-    let objects = node(
+    let mut geom_children = vec![
+        node("Vertices", vec![Prop::ArrF64(verts)], vec![]),
+        node("PolygonVertexIndex", vec![Prop::ArrI32(poly)], vec![]),
+        node("GeometryVersion", vec![Prop::I32(124)], vec![]),
+    ];
+    geom_children.extend(layers);
+    let mut objects = node(
         "Objects",
         vec![],
         vec![
-            node(
-                "Geometry",
-                vec![Prop::I64(geom_id), obj_name("remesh", "Geometry"), s("Mesh")],
-                vec![
-                    node("Vertices", vec![Prop::ArrF64(verts)], vec![]),
-                    node("PolygonVertexIndex", vec![Prop::ArrI32(poly)], vec![]),
-                    node("GeometryVersion", vec![Prop::I32(124)], vec![]),
-                ],
-            ),
+            node("Geometry", vec![Prop::I64(geom_id), obj_name("remesh", "Geometry"), s("Mesh")], geom_children),
             node(
                 "Model",
                 vec![Prop::I64(model_id), obj_name("remesh", "Model"), s("Mesh")],
@@ -235,7 +459,8 @@ pub fn save(path: &Path, mesh: &PolyMesh) -> Result<()> {
             ),
         ],
     );
-    let conns = node(
+    objects.children.extend(extra_objects);
+    let mut conns = node(
         "Connections",
         vec![],
         vec![
@@ -243,6 +468,7 @@ pub fn save(path: &Path, mesh: &PolyMesh) -> Result<()> {
             node("C", vec![s("OO"), Prop::I64(geom_id), Prop::I64(model_id)], vec![]),
         ],
     );
+    conns.children.extend(extra_conns);
 
     let mut buf: Vec<u8> = Vec::new();
     buf.extend_from_slice(b"Kaydara FBX Binary  \0");

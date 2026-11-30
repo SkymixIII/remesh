@@ -195,7 +195,7 @@ pub fn extract(l: &Level, scale: f64, boundary: &[bool], quad_dominant: bool) ->
     for f in faces {
         split_polygon(&pos, f, if quad_dominant { 4 } else { 5 }, &mut edges, &mut out);
     }
-    compact_poly(PolyMesh { positions: pos, faces: out })
+    compact_poly(PolyMesh { positions: pos, faces: out, ..Default::default() })
 }
 
 /// Garde au plus deux faces par arête (et une seule par arête orientée).
@@ -416,7 +416,7 @@ pub fn compact_poly(m: PolyMesh) -> PolyMesh {
             *v = remap[*v as usize];
         }
     }
-    PolyMesh { positions: pos, faces }
+    PolyMesh { positions: pos, faces, ..Default::default() }
 }
 
 /// Découpe chaque polygone à n côtés en n quads (centre + milieux des arêtes).
@@ -443,5 +443,5 @@ pub fn subdivide_to_quads(m: &PolyMesh) -> PolyMesh {
             faces.push(vec![f[e], mids[e], ci, mids[(e + k - 1) % k]]);
         }
     }
-    PolyMesh { positions: pos, faces }
+    PolyMesh { positions: pos, faces, ..Default::default() }
 }

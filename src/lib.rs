@@ -3,6 +3,7 @@
 //! Étapes : nettoyage -> raffinement -> champ d'orientation -> champ de position
 //! -> extraction des quads -> lissage et recollage sur la surface d'origine.
 
+pub mod bake;
 pub mod clean;
 pub mod extract;
 pub mod field;
@@ -10,6 +11,8 @@ pub mod io;
 pub mod math;
 pub mod mesh;
 pub mod project;
+pub mod texture;
+pub mod uv;
 
 use mesh::PolyMesh;
 use std::time::Instant;
@@ -25,6 +28,12 @@ pub struct Options {
     pub weld: f64,
     pub min_component: f64,
     pub seed: u64,
+    /// Transférer la couleur du scan (texture, matériaux, couleurs de sommets) sur le résultat.
+    pub textures: bool,
+    /// Côté de la texture générée, en pixels.
+    pub texture_size: u32,
+    /// Générer aussi une carte de normales avec les détails du scan.
+    pub normal_map: bool,
 }
 
 impl Default for Options {
@@ -39,6 +48,9 @@ impl Default for Options {
             weld: 1e-6,
             min_component: 0.01,
             seed: 1,
+            textures: true,
+            texture_size: 2048,
+            normal_map: true,
         }
     }
 }
@@ -105,6 +117,25 @@ pub fn remesh(input: &PolyMesh, opts: &Options, log: &dyn Fn(String)) -> anyhow:
     let grid = project::TriGrid::new(&tri);
     project::relax_and_project(&mut out, &grid, opts.relax);
     log(format!("Extraction   : {:.2} s", t.elapsed().as_secs_f64()));
+
+    if opts.textures && input.look.has_color() {
+        let t = Instant::now();
+        let size = opts.texture_size.clamp(64, 8192);
+        let face_uv = uv::unwrap(&out, size, 4.0);
+        let baked = bake::bake(input, &out, &face_uv, &bake::BakeOptions { size, normal_map: opts.normal_map });
+        out.look = mesh::Appearance {
+            face_uv,
+            face_material: Vec::new(),
+            materials: vec![mesh::Material {
+                name: "remesh".into(),
+                color: [1.0; 4],
+                texture: Some(std::sync::Arc::new(baked.color)),
+                normal_map: baked.normal.map(std::sync::Arc::new),
+            }],
+            vertex_colors: Vec::new(),
+        };
+        log(format!("Textures     : {size} x {size} px ({:.2} s)", t.elapsed().as_secs_f64()));
+    }
     Ok(out)
 }
 
@@ -216,6 +247,61 @@ mod tests {
             for a in &back.positions {
                 assert!(mesh.positions.iter().any(|b| (*a - *b).norm() < 1e-5), "{ext} : sommet {a:?} inattendu");
             }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Couleur « vraie » d'un point de la sphère (pour vérifier le transfert).
+    fn sphere_color(p: Vec3) -> [f32; 3] {
+        [(0.5 + 0.45 * p.x) as f32, (0.5 + 0.45 * p.y) as f32, (0.5 - 0.45 * p.z) as f32]
+    }
+
+    fn colored_sphere() -> PolyMesh {
+        let mut m = sphere(40, 80);
+        m.look.vertex_colors = m.positions.iter().map(|&p| sphere_color(p)).collect();
+        m
+    }
+
+    #[test]
+    fn textures_are_baked_onto_the_result() {
+        let input = colored_sphere();
+        let opts = Options { faces: 800, texture_size: 512, ..Default::default() };
+        let out = remesh(&input, &opts, &|_| {}).unwrap();
+        let look = &out.look;
+        assert_eq!(look.face_uv.len(), out.faces.len());
+        let tex = look.materials[0].texture.as_ref().expect("texture de couleur");
+        assert!(look.materials[0].normal_map.is_some());
+        // Au centre de chaque face, la texture redonne la couleur du scan d'origine.
+        let mut worst = 0.0f32;
+        for (f, uv) in out.faces.iter().zip(&look.face_uv) {
+            assert!(uv.iter().flatten().all(|&c| (0.0..=1.0).contains(&c)), "UV hors du carré");
+            let k = f.len() as f32;
+            let (u, v) = (uv.iter().map(|q| q[0]).sum::<f32>() / k, uv.iter().map(|q| q[1]).sum::<f32>() / k);
+            let p = f.iter().fold(Vec3::ZERO, |s, &i| s + out.positions[i as usize]) / f.len() as f64;
+            let want = sphere_color(p.normalized());
+            let got = texture::sample(tex, u, v);
+            for d in 0..3 {
+                worst = worst.max((texture::to_linear(got[d]) - want[d]).abs());
+            }
+        }
+        assert!(worst < 0.05, "écart de couleur trop grand : {worst}");
+    }
+
+    #[test]
+    fn textured_files_roundtrip() {
+        let input = colored_sphere();
+        let opts = Options { faces: 300, texture_size: 256, normal_map: false, ..Default::default() };
+        let out = remesh(&input, &opts, &|_| {}).unwrap();
+        let dir = std::env::temp_dir().join(format!("remesh-tex-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ext in ["obj", "fbx", "glb"] {
+            let p = dir.join(format!("t.{ext}"));
+            io::save(&p, &out).unwrap();
+            let back = io::load(&p).unwrap();
+            assert!(back.look.has_color(), "{ext} : couleur perdue");
+            assert_eq!(back.look.face_uv.len(), back.faces.len(), "{ext} : UV manquantes");
+            let tex = back.look.materials.iter().find_map(|m| m.texture.clone()).expect("texture relue");
+            assert_eq!(tex.width(), 256, "{ext}");
         }
         std::fs::remove_dir_all(&dir).ok();
     }

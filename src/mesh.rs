@@ -1,12 +1,69 @@
 //! Représentations de maillages utilisées par l'outil.
 
 use crate::math::Vec3;
+use std::sync::Arc;
+
+/// Image RGBA 8 bits (couleurs sRGB).
+pub type Image = image::RgbaImage;
+
+/// Un matériau : couleur de base (linéaire) et texture de couleur éventuelle.
+#[derive(Clone, Debug)]
+pub struct Material {
+    pub name: String,
+    /// Couleur multiplicative, en linéaire (comme glTF).
+    pub color: [f32; 4],
+    /// Texture de couleur (sRGB).
+    pub texture: Option<Arc<Image>>,
+    /// Carte de normales (espace tangent, convention OpenGL / MikkTSpace).
+    pub normal_map: Option<Arc<Image>>,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Material { name: "remesh".into(), color: [1.0; 4], texture: None, normal_map: None }
+    }
+}
+
+/// Apparence d'un maillage : UV, matériaux, couleurs de sommets. Tout est optionnel.
+#[derive(Clone, Debug, Default)]
+pub struct Appearance {
+    /// UV de chaque coin de chaque face (vide, ou une liste par face).
+    /// Convention OBJ / Blender : v = 0 en bas de l'image.
+    pub face_uv: Vec<Vec<[f32; 2]>>,
+    /// Matériau de chaque face (vide = matériau 0 partout).
+    pub face_material: Vec<u32>,
+    pub materials: Vec<Material>,
+    /// Couleur de chaque sommet en linéaire (vide si aucune).
+    pub vertex_colors: Vec<[f32; 3]>,
+}
+
+impl Appearance {
+    /// Vrai si le maillage porte une information de couleur à transférer.
+    pub fn has_color(&self) -> bool {
+        if !self.vertex_colors.is_empty() {
+            return true;
+        }
+        // Matériaux réellement utilisés par les faces.
+        let mut used = vec![self.face_material.is_empty(); self.materials.len().max(1)];
+        for &m in &self.face_material {
+            if let Some(u) = used.get_mut(m as usize) {
+                *u = true;
+            }
+        }
+        let used: Vec<&Material> = self.materials.iter().zip(&used).filter(|x| *x.1).map(|x| x.0).collect();
+        (!self.face_uv.is_empty() && used.iter().any(|m| m.texture.is_some()))
+            // Plusieurs couleurs unies différentes. Une seule couleur unie ne mérite pas
+            // une texture : c'est souvent le gris par défaut des exports.
+            || used.windows(2).any(|w| w[0].color.iter().zip(&w[1].color).any(|(a, b)| (a - b).abs() > 1e-3))
+    }
+}
 
 /// Maillage polygonal générique (faces de 3, 4, ... sommets).
 #[derive(Clone, Debug, Default)]
 pub struct PolyMesh {
     pub positions: Vec<Vec3>,
     pub faces: Vec<Vec<u32>>,
+    pub look: Appearance,
 }
 
 /// Maillage triangulaire.
@@ -26,6 +83,27 @@ impl PolyMesh {
             }
         }
         TriMesh { positions: self.positions.clone(), tris }
+    }
+
+    /// Normales lissées par sommet (pondérées par l'aire des faces).
+    pub fn vertex_normals(&self) -> Vec<Vec3> {
+        let mut n = vec![Vec3::ZERO; self.positions.len()];
+        for f in &self.faces {
+            let k = f.len();
+            let mut fnrm = Vec3::ZERO;
+            for e in 0..k {
+                fnrm += self.positions[f[e] as usize].cross(self.positions[f[(e + 1) % k] as usize]);
+            }
+            for &v in f {
+                n[v as usize] += fnrm;
+            }
+        }
+        n.into_iter()
+            .map(|v| {
+                let u = v.normalized();
+                if u == Vec3::ZERO { Vec3::new(0.0, 1.0, 0.0) } else { u }
+            })
+            .collect()
     }
 
     /// Nombre de faces par nombre de côtés : (triangles, quads, autres).
