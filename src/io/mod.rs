@@ -8,6 +8,11 @@ use crate::mesh::PolyMesh;
 use anyhow::{Result, bail};
 use std::path::Path;
 
+/// Nom du fichier seul (les messages d'erreur restent courts).
+pub(crate) fn file_name(p: &Path) -> String {
+    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
 fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }

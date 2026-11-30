@@ -1,3 +1,4 @@
+use super::file_name;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use anyhow::{Context, Result};
@@ -7,7 +8,7 @@ use std::path::Path;
 pub fn load(path: &Path) -> Result<PolyMesh> {
     let opts = tobj::LoadOptions { single_index: false, triangulate: false, ignore_points: true, ignore_lines: true };
     let (models, _materials) =
-        tobj::load_obj(path, &opts).with_context(|| format!("impossible de lire {}", path.display()))?;
+        tobj::load_obj(path, &opts).with_context(|| format!("impossible de lire {}", file_name(path)))?;
     let mut out = PolyMesh::default();
     for m in models {
         let mesh = m.mesh;
@@ -32,7 +33,7 @@ pub fn load(path: &Path) -> Result<PolyMesh> {
 }
 
 pub fn save(path: &Path, mesh: &PolyMesh) -> Result<()> {
-    let f = std::fs::File::create(path).with_context(|| format!("impossible de créer {}", path.display()))?;
+    let f = std::fs::File::create(path).with_context(|| format!("impossible de créer {}", file_name(path)))?;
     let mut w = BufWriter::new(f);
     writeln!(w, "# remesh : {} sommets, {} faces", mesh.positions.len(), mesh.faces.len())?;
     writeln!(w, "o remesh")?;

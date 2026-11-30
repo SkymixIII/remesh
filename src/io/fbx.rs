@@ -2,6 +2,7 @@
 //! écriture d'un FBX binaire 7.4 minimal (un seul maillage, sans matériaux),
 //! suffisant pour l'import dans Blender.
 
+use super::file_name;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use anyhow::{Context, Result, anyhow};
@@ -17,7 +18,7 @@ pub fn load(path: &Path) -> Result<PolyMesh> {
     };
     let path_str = path.to_str().ok_or_else(|| anyhow!("chemin invalide"))?;
     let scene = ufbx::load_file(path_str, opts)
-        .map_err(|e| anyhow!("impossible de lire le FBX {} : {:?}", path.display(), e.description))?;
+        .map_err(|e| anyhow!("impossible de lire le FBX {} : {}", file_name(path), e.description))?;
     let mut out = PolyMesh::default();
     for node in scene.nodes.iter() {
         let Some(mesh) = node.mesh.as_ref() else { continue };
@@ -47,7 +48,7 @@ pub fn load(path: &Path) -> Result<PolyMesh> {
         }
     }
     if out.faces.is_empty() {
-        return Err(anyhow!("aucun maillage trouvé dans {}", path.display()));
+        return Err(anyhow!("aucun maillage trouvé dans {}", file_name(path)));
     }
     Ok(out)
 }
@@ -263,7 +264,7 @@ pub fn save(path: &Path, mesh: &PolyMesh) -> Result<()> {
     buf.extend_from_slice(&[
         0xf8, 0x5a, 0x8c, 0x6a, 0xde, 0xf5, 0xd9, 0x7e, 0xec, 0xe9, 0x0c, 0xe3, 0x75, 0x8f, 0x29, 0x0b,
     ]);
-    let mut f = std::fs::File::create(path).with_context(|| format!("impossible de créer {}", path.display()))?;
+    let mut f = std::fs::File::create(path).with_context(|| format!("impossible de créer {}", file_name(path)))?;
     f.write_all(&buf)?;
     Ok(())
 }
