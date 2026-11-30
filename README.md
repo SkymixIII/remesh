@@ -7,6 +7,9 @@ Outil en ligne de commande, écrit en Rust, qui **remaille des scans 3D en quads
 - Sortie : `.obj` (conseillé), `.fbx` ou `.glb`
 - 100 % de quads par défaut, maillage fermé et propre (pas d'arêtes non-manifold)
 - Rapide : environ 1 s pour un scan de 100 000 triangles, environ 13 s pour 1,6 million (4 cœurs)
+- Deux façons de l'utiliser : une **interface graphique** (`remesh-gui`) ou la **ligne de commande** (`remesh`)
+
+![interface](docs/interface.png)
 
 | Armadillo (100 k triangles → 5 400 quads, 0,9 s) |
 |---|
@@ -20,6 +23,8 @@ Outil en ligne de commande, écrit en Rust, qui **remaille des scans 3D en quads
 
 **Option 1 : télécharger le programme tout fait.** Dans l'onglet *Actions* du dépôt GitHub,
 ouvre le dernier build réussi et télécharge `remesh-windows`, `remesh-macos` ou `remesh-linux`.
+Chaque archive contient les deux programmes : `remesh-gui` (interface) et `remesh` (ligne de commande).
+Sous macOS, au premier lancement : clic droit sur le programme > *Ouvrir* (il n'est pas signé).
 
 **Option 2 : compiler toi-même.** Installe Rust depuis <https://rustup.rs>, puis dans ce dossier :
 
@@ -27,9 +32,24 @@ ouvre le dernier build réussi et télécharge `remesh-windows`, `remesh-macos` 
 cargo build --release
 ```
 
-Le programme se trouve ensuite dans `target/release/remesh` (`remesh.exe` sous Windows).
+Les programmes se trouvent ensuite dans `target/release/` : `remesh-gui` et `remesh`
+(`.exe` sous Windows). Pour ne compiler que la ligne de commande :
+`cargo build --release --no-default-features`.
 
-## Utilisation
+## Interface graphique
+
+Lance `remesh-gui` (double-clic), ou `remesh-gui mon_scan.glb` pour ouvrir directement un fichier.
+
+1. **Ouvrir** un scan, ou le glisser dans la fenêtre.
+2. Régler le **nombre de faces** (curseur ou raccourcis 1 k / 5 k / 20 k / 50 k) et le type de faces.
+3. Cliquer sur **Remailler** (Ctrl+Entrée). Le calcul tourne en arrière-plan.
+4. Comparer avec les boutons **Original / Résultat** en haut de la vue 3D.
+5. **Exporter** (Ctrl+E) en OBJ, FBX ou GLB.
+
+Dans la vue 3D, comme dans Blender : glisser pour tourner, clic droit (ou Maj + glisser) pour
+déplacer, molette pour zoomer, double-clic pour recentrer.
+
+## Ligne de commande
 
 ```sh
 # Le plus simple : environ 5 000 quads, résultat dans mon_scan_remesh.obj
@@ -101,11 +121,15 @@ cargo test --release    # tests automatiques
 cargo clippy            # vérifications du code
 ```
 
+Pour tester l'interface sans écran (Linux) : `REMESH_GUI_SCREENSHOT=capture.ppm xvfb-run remesh-gui scan.obj`
+ouvre le fichier, remaille, enregistre une capture puis ferme la fenêtre.
+
 Organisation du code (`src/`) :
 
 | Fichier | Rôle |
 |---|---|
 | `main.rs` | Ligne de commande |
+| `gui/` | Interface graphique (egui) et vue 3D (OpenGL) |
 | `lib.rs` | Enchaînement des étapes et tests |
 | `clean.rs` | Nettoyage et raffinement |
 | `field.rs` | Hiérarchie, champs d'orientation et de position |

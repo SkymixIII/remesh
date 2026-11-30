@@ -14,13 +14,13 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            exe: remesh
+            exe: ""
             name: remesh-linux
           - os: windows-latest
-            exe: remesh.exe
+            exe: .exe
             name: remesh-windows
           - os: macos-latest
-            exe: remesh
+            exe: ""
             name: remesh-macos
     runs-on: ${{ matrix.os }}
     steps:
@@ -31,4 +31,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: target/release/${{ matrix.exe }}
+          path: |
+            target/release/remesh${{ matrix.exe }}
+            target/release/remesh-gui${{ matrix.exe }}

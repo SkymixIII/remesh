@@ -1,0 +1,401 @@
+//! Vue 3D : rendu OpenGL (via glow) d'un maillage, avec caméra orbitale.
+
+use eframe::egui;
+use eframe::glow::{self, HasContext};
+use remesh::math::{Vec3, edge_key};
+use remesh::mesh::PolyMesh;
+use std::sync::{Arc, Mutex};
+
+/// Données prêtes à envoyer à la carte graphique.
+struct GpuData {
+    /// Triangles : position (3) + normale (3) par sommet.
+    tris: Vec<f32>,
+    /// Arêtes : position (3) par extrémité.
+    lines: Vec<f32>,
+}
+
+/// Convertit un maillage en données d'affichage, ramené dans une sphère de rayon 1.
+fn build_gpu_data(m: &PolyMesh) -> GpuData {
+    let (lo, hi) = remesh::mesh::bbox(&m.positions);
+    let center = (lo + hi) * 0.5;
+    let radius = ((hi - lo).norm() * 0.5).max(1e-12);
+    let p = |i: u32| (m.positions[i as usize] - center) / radius;
+    let mut tris = Vec::with_capacity(m.faces.len() * 2 * 18);
+    let mut seen = remesh::math::HashSet::default();
+    let mut lines = Vec::new();
+    for f in &m.faces {
+        let k = f.len();
+        if k < 3 {
+            continue;
+        }
+        let mut n = Vec3::ZERO;
+        for e in 0..k {
+            n += p(f[e]).cross(p(f[(e + 1) % k]));
+        }
+        let n = n.normalized();
+        for t in 1..k - 1 {
+            for v in [f[0], f[t], f[t + 1]] {
+                let q = p(v);
+                tris.extend_from_slice(&[q.x as f32, q.y as f32, q.z as f32, n.x as f32, n.y as f32, n.z as f32]);
+            }
+        }
+        for e in 0..k {
+            let (a, b) = (f[e], f[(e + 1) % k]);
+            if seen.insert(edge_key(a, b)) {
+                for v in [a, b] {
+                    let q = p(v);
+                    lines.extend_from_slice(&[q.x as f32, q.y as f32, q.z as f32]);
+                }
+            }
+        }
+    }
+    GpuData { tris, lines }
+}
+
+#[derive(Clone, Copy)]
+pub struct Camera {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub target: [f32; 3],
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Camera { yaw: 0.6 + std::f32::consts::PI, pitch: 0.35, distance: 3.2, target: [0.0; 3] }
+    }
+}
+
+type Mat4 = [f32; 16]; // colonnes
+
+fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut r = [0.0; 16];
+    for c in 0..4 {
+        for row in 0..4 {
+            r[c * 4 + row] = (0..4).map(|k| a[k * 4 + row] * b[c * 4 + k]).sum();
+        }
+    }
+    r
+}
+
+impl Camera {
+    /// Axes de la caméra (droite, haut, arrière) dans le repère du monde.
+    pub fn basis(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let (cy, sy, cp, sp) = (self.yaw.cos(), self.yaw.sin(), self.pitch.cos(), self.pitch.sin());
+        let back = [sy * cp, sp, cy * cp];
+        let right = [cy, 0.0, -sy];
+        let up = [
+            back[1] * right[2] - back[2] * right[1],
+            back[2] * right[0] - back[0] * right[2],
+            back[0] * right[1] - back[1] * right[0],
+        ];
+        (right, up, back)
+    }
+
+    pub fn view(&self) -> Mat4 {
+        let (r, u, b) = self.basis();
+        let eye = [
+            self.target[0] + b[0] * self.distance,
+            self.target[1] + b[1] * self.distance,
+            self.target[2] + b[2] * self.distance,
+        ];
+        let d = |v: [f32; 3]| v[0] * eye[0] + v[1] * eye[1] + v[2] * eye[2];
+        [r[0], u[0], b[0], 0.0, r[1], u[1], b[1], 0.0, r[2], u[2], b[2], 0.0, -d(r), -d(u), -d(b), 1.0]
+    }
+
+    pub fn proj(&self, aspect: f32) -> Mat4 {
+        let f = 1.0 / (0.35f32).tan();
+        let (near, far) = (0.01 * self.distance, 100.0 * self.distance);
+        [
+            f / aspect,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            f,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            (far + near) / (near - far),
+            -1.0,
+            0.0,
+            0.0,
+            2.0 * far * near / (near - far),
+            0.0,
+        ]
+    }
+
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        let (r, u, _) = self.basis();
+        let s = self.distance * 0.0015;
+        for i in 0..3 {
+            self.target[i] += (-r[i] * dx + u[i] * dy) * s;
+        }
+    }
+}
+
+struct Gl {
+    program: glow::Program,
+    tri_vao: glow::VertexArray,
+    tri_vbo: glow::Buffer,
+    line_vao: glow::VertexArray,
+    line_vbo: glow::Buffer,
+    tri_count: i32,
+    line_count: i32,
+}
+
+#[derive(Default)]
+struct Shared {
+    gl: Option<Gl>,
+    pending: Option<GpuData>,
+    failed: Option<String>,
+}
+
+/// Le visualiseur : garde les données GPU et dessine dans une zone de l'interface.
+pub struct Viewer {
+    shared: Arc<Mutex<Shared>>,
+    pub camera: Camera,
+    pub wireframe: bool,
+    has_mesh: bool,
+}
+
+impl Default for Viewer {
+    fn default() -> Self {
+        Viewer { shared: Arc::default(), camera: Camera::default(), wireframe: true, has_mesh: false }
+    }
+}
+
+const VS: &str = r#"
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_nrm;
+uniform mat4 u_mvp;
+uniform mat4 u_view;
+out vec3 v_nrm;
+void main() {
+    v_nrm = mat3(u_view) * a_nrm;
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+}
+"#;
+
+const FS: &str = r#"
+precision mediump float;
+in vec3 v_nrm;
+uniform vec4 u_color;
+uniform int u_lit;
+out vec4 o_color;
+void main() {
+    if (u_lit == 0) { o_color = u_color; return; }
+    vec3 n = normalize(v_nrm);
+    if (!gl_FrontFacing) n = -n;
+    float key = max(dot(n, normalize(vec3(0.45, 0.65, 0.6))), 0.0);
+    float fill = max(dot(n, normalize(vec3(-0.7, -0.1, 0.4))), 0.0) * 0.3;
+    float rim = pow(1.0 - max(n.z, 0.0), 3.0) * 0.18;
+    vec3 c = u_color.rgb * (0.10 + 0.85 * key + fill) + vec3(rim);
+    if (!gl_FrontFacing) c *= vec3(0.75, 0.55, 0.55);
+    o_color = vec4(c, 1.0);
+}
+"#;
+
+unsafe fn create_gl(gl: &glow::Context) -> Result<Gl, String> {
+    unsafe {
+        let version = egui_glow_version(gl);
+        let program = gl.create_program()?;
+        let mut shaders = Vec::new();
+        for (kind, src) in [(glow::VERTEX_SHADER, VS), (glow::FRAGMENT_SHADER, FS)] {
+            let s = gl.create_shader(kind)?;
+            gl.shader_source(s, &format!("{version}\n{src}"));
+            gl.compile_shader(s);
+            if !gl.get_shader_compile_status(s) {
+                return Err(gl.get_shader_info_log(s));
+            }
+            gl.attach_shader(program, s);
+            shaders.push(s);
+        }
+        gl.link_program(program);
+        if !gl.get_program_link_status(program) {
+            return Err(gl.get_program_info_log(program));
+        }
+        for s in shaders {
+            gl.detach_shader(program, s);
+            gl.delete_shader(s);
+        }
+        let tri_vao = gl.create_vertex_array()?;
+        let tri_vbo = gl.create_buffer()?;
+        gl.bind_vertex_array(Some(tri_vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(tri_vbo));
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
+        let line_vao = gl.create_vertex_array()?;
+        let line_vbo = gl.create_buffer()?;
+        gl.bind_vertex_array(Some(line_vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(line_vbo));
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 12, 0);
+        gl.bind_vertex_array(None);
+        Ok(Gl { program, tri_vao, tri_vbo, line_vao, line_vbo, tri_count: 0, line_count: 0 })
+    }
+}
+
+fn egui_glow_version(gl: &glow::Context) -> &'static str {
+    if gl.version().is_embedded { "#version 300 es" } else { "#version 330 core" }
+}
+
+impl Viewer {
+    /// Remplace le maillage affiché.
+    pub fn set_mesh(&mut self, mesh: Option<&PolyMesh>) {
+        let mut s = self.shared.lock().unwrap();
+        s.pending = Some(mesh.map(build_gpu_data).unwrap_or(GpuData { tris: Vec::new(), lines: Vec::new() }));
+        self.has_mesh = mesh.is_some();
+    }
+
+    pub fn reset_camera(&mut self) {
+        self.camera = Camera::default();
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.shared.lock().unwrap().failed.clone()
+    }
+
+    /// Dessine la vue 3D dans `rect` et gère la souris.
+    pub fn ui(&mut self, ui: &mut egui::Ui, rect: egui::Rect) -> egui::Response {
+        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+
+        // Fond dégradé (comme la vue 3D de Blender).
+        let mut bg = egui::Mesh::default();
+        let top = egui::Color32::from_rgb(0x48, 0x4b, 0x50);
+        let bottom = egui::Color32::from_rgb(0x2a, 0x2b, 0x2e);
+        bg.colored_vertex(rect.left_top(), top);
+        bg.colored_vertex(rect.right_top(), top);
+        bg.colored_vertex(rect.right_bottom(), bottom);
+        bg.colored_vertex(rect.left_bottom(), bottom);
+        bg.add_triangle(0, 1, 2);
+        bg.add_triangle(0, 2, 3);
+        ui.painter_at(rect).add(egui::Shape::mesh(bg));
+
+        // Souris : clic gauche ou milieu = tourner, clic droit ou Maj = déplacer, molette = zoom.
+        let shift = ui.input(|i| i.modifiers.shift);
+        if response.dragged_by(egui::PointerButton::Secondary)
+            || (shift
+                && (response.dragged_by(egui::PointerButton::Primary)
+                    || response.dragged_by(egui::PointerButton::Middle)))
+        {
+            let d = response.drag_delta();
+            self.camera.pan(d.x, d.y);
+        } else if response.dragged_by(egui::PointerButton::Primary) || response.dragged_by(egui::PointerButton::Middle)
+        {
+            let d = response.drag_delta();
+            self.camera.yaw -= d.x * 0.008;
+            self.camera.pitch = (self.camera.pitch + d.y * 0.008).clamp(-1.55, 1.55);
+        }
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                self.camera.distance = (self.camera.distance * (-scroll * 0.002).exp()).clamp(0.05, 50.0);
+            }
+        }
+        if response.double_clicked() {
+            self.reset_camera();
+        }
+
+        let aspect = rect.width() / rect.height().max(1.0);
+        let view = self.camera.view();
+        let mvp = mul(&self.camera.proj(aspect), &view);
+        let wire = self.wireframe;
+        let shared = self.shared.clone();
+        let cb = eframe::egui_glow::CallbackFn::new(move |_info, painter| {
+            let gl = painter.gl();
+            let mut s = shared.lock().unwrap();
+            unsafe {
+                if s.gl.is_none() && s.failed.is_none() {
+                    match create_gl(gl) {
+                        Ok(g) => s.gl = Some(g),
+                        Err(e) => s.failed = Some(e),
+                    }
+                }
+                let pending = s.pending.take();
+                let Some(g) = s.gl.as_mut() else { return };
+                if let Some(data) = pending {
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(g.tri_vbo));
+                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&data.tris), glow::STATIC_DRAW);
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(g.line_vbo));
+                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&data.lines), glow::STATIC_DRAW);
+                    g.tri_count = (data.tris.len() / 6) as i32;
+                    g.line_count = (data.lines.len() / 3) as i32;
+                }
+                if g.tri_count == 0 {
+                    return;
+                }
+                gl.enable(glow::DEPTH_TEST);
+                gl.depth_func(glow::LEQUAL);
+                gl.depth_mask(true);
+                gl.clear_depth_f32(1.0);
+                gl.clear(glow::DEPTH_BUFFER_BIT);
+                gl.disable(glow::CULL_FACE);
+                gl.use_program(Some(g.program));
+                let loc = |n: &str| gl.get_uniform_location(g.program, n);
+                gl.uniform_matrix_4_f32_slice(loc("u_mvp").as_ref(), false, &mvp);
+                gl.uniform_matrix_4_f32_slice(loc("u_view").as_ref(), false, &view);
+                // Surface.
+                gl.enable(glow::POLYGON_OFFSET_FILL);
+                gl.polygon_offset(1.0, 1.0);
+                gl.disable(glow::BLEND);
+                gl.uniform_1_i32(loc("u_lit").as_ref(), 1);
+                gl.uniform_4_f32(loc("u_color").as_ref(), 0.78, 0.78, 0.80, 1.0);
+                gl.bind_vertex_array(Some(g.tri_vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, g.tri_count);
+                gl.disable(glow::POLYGON_OFFSET_FILL);
+                // Fil de fer par-dessus.
+                if wire && g.line_count > 0 {
+                    gl.enable(glow::BLEND);
+                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                    gl.depth_mask(false);
+                    gl.uniform_1_i32(loc("u_lit").as_ref(), 0);
+                    gl.uniform_4_f32(loc("u_color").as_ref(), 0.05, 0.05, 0.06, 0.55);
+                    gl.bind_vertex_array(Some(g.line_vao));
+                    gl.draw_arrays(glow::LINES, 0, g.line_count);
+                    gl.depth_mask(true);
+                }
+                gl.bind_vertex_array(None);
+                gl.use_program(None);
+                gl.disable(glow::DEPTH_TEST);
+            }
+        });
+        ui.painter_at(rect).add(egui::PaintCallback { rect, callback: Arc::new(cb) });
+
+        self.paint_axes(ui, rect);
+        response
+    }
+
+    /// Petit repère X/Y/Z en bas à gauche, couleurs de Blender.
+    fn paint_axes(&self, ui: &egui::Ui, rect: egui::Rect) {
+        let (r, u, b) = self.camera.basis();
+        let origin = egui::pos2(rect.left() + 42.0, rect.bottom() - 42.0);
+        let painter = ui.painter_at(rect);
+        let mut axes = [
+            ([1.0f32, 0.0, 0.0], egui::Color32::from_rgb(0xe8, 0x4a, 0x5f), "X"),
+            ([0.0, 1.0, 0.0], egui::Color32::from_rgb(0x8c, 0xc1, 0x3f), "Y"),
+            ([0.0, 0.0, 1.0], egui::Color32::from_rgb(0x4a, 0x8f, 0xe8), "Z"),
+        ];
+        let dot = |a: [f32; 3], v: [f32; 3]| a[0] * v[0] + a[1] * v[1] + a[2] * v[2];
+        axes.sort_by(|x, y| dot(x.0, b).total_cmp(&dot(y.0, b)));
+        for (a, col, name) in axes {
+            let end = origin + egui::vec2(dot(a, r), -dot(a, u)) * 26.0;
+            painter.line_segment([origin, end], egui::Stroke::new(2.0, col));
+            painter.circle_filled(end, 8.0, col);
+            painter.text(
+                end,
+                egui::Align2::CENTER_CENTER,
+                name,
+                egui::FontId::proportional(10.0),
+                egui::Color32::BLACK,
+            );
+        }
+    }
+
+    pub fn has_mesh(&self) -> bool {
+        self.has_mesh
+    }
+}
