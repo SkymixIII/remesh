@@ -90,7 +90,7 @@ fn barycentric(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> [f64; 3] {
 struct Tangents<'a> {
     mesh: &'a PolyMesh,
     uv: &'a [Vec<[f32; 2]>],
-    normals: &'a [Vec3],
+    normals: &'a [Vec<Vec3>],
     out: Vec<Vec<[f32; 4]>>,
 }
 
@@ -106,7 +106,7 @@ impl Geometry for Tangents<'_> {
         [p.x as f32, p.y as f32, p.z as f32]
     }
     fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
-        let n = self.normals[self.mesh.faces[face][vert] as usize];
+        let n = self.normals[face][vert];
         [n.x as f32, n.y as f32, n.z as f32]
     }
     fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
@@ -117,7 +117,7 @@ impl Geometry for Tangents<'_> {
     }
 }
 
-pub fn corner_tangents(mesh: &PolyMesh, uv: &[Vec<[f32; 2]>], normals: &[Vec3]) -> Vec<Vec<[f32; 4]>> {
+pub fn corner_tangents(mesh: &PolyMesh, uv: &[Vec<[f32; 2]>], normals: &[Vec<Vec3>]) -> Vec<Vec<[f32; 4]>> {
     let out = mesh.faces.iter().map(|f| vec![[1.0, 0.0, 0.0, 1.0]; f.len()]).collect();
     let mut g = Tangents { mesh, uv, normals, out };
     let _ = generate_tangents(&mut g);
@@ -132,7 +132,7 @@ type Texel = (u32, [f32; 3], [f32; 3]);
 pub fn bake(source: &PolyMesh, target: &PolyMesh, uv: &[Vec<[f32; 2]>], opts: &BakeOptions) -> Baked {
     let src = Source::new(source);
     let grid = TriGrid::new(&src.tri);
-    let normals = target.vertex_normals();
+    let normals = target.corner_normals();
     let tangents = if opts.normal_map { corner_tangents(target, uv, &normals) } else { Vec::new() };
     let size = opts.size as usize;
     let look = &source.look;
@@ -200,7 +200,7 @@ pub fn bake(source: &PolyMesh, target: &PolyMesh, uv: &[Vec<[f32; 2]>], opts: &B
                         }
                         let vid = corners.map(|c| f[c] as usize);
                         let p = (0..3).fold(Vec3::ZERO, |s, j| s + target.positions[vid[j]] * w[j]);
-                        let n = (0..3).fold(Vec3::ZERO, |s, j| s + normals[vid[j]] * w[j]).normalized();
+                        let n = (0..3).fold(Vec3::ZERO, |s, j| s + normals[fi][corners[j]] * w[j]).normalized();
                         let Some((col, sn)) = probe(p, n) else { continue };
                         let mut tn = [0.5, 0.5, 1.0];
                         if opts.normal_map {

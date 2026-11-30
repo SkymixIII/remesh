@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use remesh::mesh::Shading;
 use remesh::{Options, io, remesh};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -55,6 +56,19 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     seed: u64,
 
+    /// Densité adaptative, de 0 (quads de taille uniforme) à 1 : petits quads dans les zones
+    /// anguleuses ou très courbées, grands quads sur les zones plates. Essaie 0.5
+    #[arg(short, long, default_value_t = 0.0)]
+    adaptive: f64,
+
+    /// Ombrage des quads : auto (lisse, arêtes vives gardées), smooth (tout lisse), flat (facettes)
+    #[arg(long, value_enum, default_value_t = ShadingArg::Auto)]
+    shading: ShadingArg,
+
+    /// Angle (en degrés) au-delà duquel une arête reste vive, avec --shading auto
+    #[arg(long, default_value_t = 30.0)]
+    auto_angle: f32,
+
     /// Ne transfère pas la couleur (texture) du scan sur le résultat
     #[arg(long)]
     no_textures: bool,
@@ -70,6 +84,13 @@ struct Args {
     /// Nombre de threads (0 = tous les cœurs)
     #[arg(short = 'j', long, default_value_t = 0)]
     threads: usize,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum ShadingArg {
+    Auto,
+    Smooth,
+    Flat,
 }
 
 fn main() {
@@ -105,6 +126,12 @@ fn run() -> Result<()> {
         weld: args.weld,
         min_component: args.min_component,
         seed: args.seed,
+        adaptive: args.adaptive,
+        shading: match args.shading {
+            ShadingArg::Auto => Shading::Auto(args.auto_angle),
+            ShadingArg::Smooth => Shading::Smooth,
+            ShadingArg::Flat => Shading::Flat,
+        },
         textures: !args.no_textures,
         texture_size: args.texture_size,
         normal_map: !args.no_normal_map,

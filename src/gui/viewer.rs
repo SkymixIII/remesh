@@ -2,7 +2,7 @@
 
 use eframe::egui;
 use eframe::glow::{self, HasContext};
-use remesh::math::{Vec3, edge_key};
+use remesh::math::edge_key;
 use remesh::mesh::{Image, PolyMesh};
 use std::sync::{Arc, Mutex};
 
@@ -57,6 +57,7 @@ fn build_gpu_data(m: &PolyMesh) -> GpuData {
         .collect();
     let srgb = |c: f32| remesh::texture::to_srgb(c);
     let mut per_mat: Vec<Vec<f32>> = vec![Vec::new(); n_mat];
+    let corner_normals = m.corner_normals();
     let mut seen = remesh::math::HashSet::default();
     let mut lines = Vec::new();
     for (fi, f) in m.faces.iter().enumerate() {
@@ -64,11 +65,7 @@ fn build_gpu_data(m: &PolyMesh) -> GpuData {
         if k < 3 {
             continue;
         }
-        let mut n = Vec3::ZERO;
-        for e in 0..k {
-            n += p(f[e]).cross(p(f[(e + 1) % k]));
-        }
-        let n = n.normalized();
+        let cn = &corner_normals[fi];
         let mi = (look.face_material.get(fi).copied().unwrap_or(0) as usize).min(n_mat - 1);
         let mc = look.materials.get(mi).map(|m| m.color).unwrap_or([1.0; 4]);
         let fuv = if has_uv && look.face_uv[fi].len() == k { Some(&look.face_uv[fi]) } else { None };
@@ -77,6 +74,7 @@ fn build_gpu_data(m: &PolyMesh) -> GpuData {
             for c in [0, t, t + 1] {
                 let v = f[c];
                 let q = p(v);
+                let n = cn[c];
                 let uv = fuv.map(|u| u[c]).unwrap_or([0.0, 0.0]);
                 let mut col = [mc[0], mc[1], mc[2]];
                 if has_vc {

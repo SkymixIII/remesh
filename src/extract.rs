@@ -29,7 +29,8 @@ impl UnionFind {
 }
 
 /// `boundary[i]` : le sommet fin i est sur un bord (trou) du maillage d'origine.
-pub fn extract(l: &Level, scale: f64, boundary: &[bool], quad_dominant: bool) -> PolyMesh {
+/// Les tailles de quad sont lues dans `l.s`.
+pub fn extract(l: &Level, boundary: &[bool], quad_dominant: bool) -> PolyMesh {
     const MAX_LOOP: usize = 32;
     let n = l.len();
     let lattice_offset = |i: usize, j: usize| -> (i64, i64) {
@@ -37,6 +38,7 @@ pub fn extract(l: &Level, scale: f64, boundary: &[bool], quad_dominant: bool) ->
         let ti = ni.cross(qi);
         // Décalage entre les nœuds de i et de j, mesuré en pas de grille dans le repère de i.
         let d = l.o[j] - l.o[i];
+        let scale = 0.5 * (l.s[i] + l.s[j]);
         ((qi.dot(d) / scale).round() as i64, (ti.dot(d) / scale).round() as i64)
     };
 
@@ -62,6 +64,7 @@ pub fn extract(l: &Level, scale: f64, boundary: &[bool], quad_dominant: bool) ->
     let mut pos: Vec<Vec3> = Vec::new();
     let mut nrm: Vec<Vec3> = Vec::new();
     let mut wsum: Vec<f64> = Vec::new();
+    let mut size: Vec<f64> = Vec::new();
     for i in 0..n {
         let r = uf.find(i as u32) as usize;
         if cid[r] == u32::MAX {
@@ -69,12 +72,14 @@ pub fn extract(l: &Level, scale: f64, boundary: &[bool], quad_dominant: bool) ->
             pos.push(Vec3::ZERO);
             nrm.push(Vec3::ZERO);
             wsum.push(0.0);
+            size.push(0.0);
         }
         let c = cid[r] as usize;
         cid[i] = cid[r];
         let w = l.area[i].max(1e-30);
         pos[c] += l.o[i] * w;
         nrm[c] += l.n[i] * w;
+        size[c] = f64::max(size[c], l.s[i]);
         wsum[c] += w;
     }
     let mut on_border = vec![false; pos.len()];
@@ -94,6 +99,7 @@ pub fn extract(l: &Level, scale: f64, boundary: &[bool], quad_dominant: bool) ->
     let mut seen = crate::math::HashSet::default();
     for &(i, j) in &unit_edges {
         let (a, b) = (cid[i as usize], cid[j as usize]);
+        let scale = size[a as usize].max(size[b as usize]);
         if a == b || (pos[a as usize] - pos[b as usize]).norm() > 2.0 * scale {
             continue;
         }

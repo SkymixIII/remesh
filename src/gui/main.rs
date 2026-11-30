@@ -5,7 +5,7 @@ mod theme;
 mod viewer;
 
 use eframe::egui::{self, Color32, RichText};
-use remesh::mesh::PolyMesh;
+use remesh::mesh::{PolyMesh, Shading};
 use remesh::{Options, io};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,6 +77,9 @@ struct App {
     status: (String, Color32),
     last_time: Option<f64>,
     auto_screenshot: Option<(PathBuf, u32)>,
+    /// Densité adaptative : activée, et intensité choisie (gardée quand on décoche).
+    adaptive_on: bool,
+    adaptive_strength: f64,
 }
 
 const STEPS: [&str; 7] =
@@ -101,6 +104,8 @@ impl App {
             status: ("Ouvre un scan (.obj, .glb, .fbx) ou glisse-le dans la fenêtre.".into(), TEXT_WEAK),
             last_time: None,
             auto_screenshot: std::env::var_os("REMESH_GUI_SCREENSHOT").map(|p| (PathBuf::from(p), 0)),
+            adaptive_on: std::env::var_os("REMESH_GUI_ADAPTIVE").is_some(),
+            adaptive_strength: 0.5,
         }
     }
 
@@ -141,6 +146,7 @@ impl App {
         self.busy = Some(("Remaillage…".into(), Instant::now()));
         self.progress = 0.0;
         self.log.clear();
+        self.opts.adaptive = if self.adaptive_on { self.adaptive_strength } else { 0.0 };
         let opts = self.opts.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -371,6 +377,17 @@ impl App {
                     ui.selectable_value(&mut self.opts.quad_dominant, true, "Quads + triangles")
                         .on_hover_text("Faces plus grandes, quelques triangles");
                 });
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.adaptive_on, "Densité adaptative").on_hover_text(
+                    "Petits quads dans les zones anguleuses ou très courbées, grands quads sur les zones plates \
+                     (le nombre total de faces reste à peu près le même)",
+                );
+                ui.add_enabled_ui(self.adaptive_on, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Intensité");
+                        ui.add(egui::Slider::new(&mut self.adaptive_strength, 0.1..=1.0).max_decimals(2));
+                    });
+                });
             });
 
             section(ui, "Nettoyage du scan", true, |ui| {
@@ -383,6 +400,46 @@ impl App {
                         self.opts.min_component = pct / 100.0;
                     }
                 });
+            });
+
+            section(ui, "Ombrage", true, |ui| {
+                let before = self.opts.shading;
+                let auto_angle = match self.opts.shading {
+                    Shading::Auto(a) => a,
+                    _ => 30.0,
+                };
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.opts.shading, Shading::Auto(auto_angle), "Auto")
+                        .on_hover_text("Lisse, mais les arêtes vives restent nettes (comme « Shade Auto Smooth »)");
+                    ui.selectable_value(&mut self.opts.shading, Shading::Smooth, "Lisse")
+                        .on_hover_text("Tout lisse (« Shade Smooth »)");
+                    ui.selectable_value(&mut self.opts.shading, Shading::Flat, "Net")
+                        .on_hover_text("Facettes visibles (« Shade Flat »)");
+                });
+                if let Shading::Auto(mut a) = self.opts.shading {
+                    ui.horizontal(|ui| {
+                        ui.label("Angle");
+                        if ui.add(egui::Slider::new(&mut a, 1.0..=180.0).suffix("°").integer()).changed() {
+                            self.opts.shading = Shading::Auto(a);
+                        }
+                    });
+                }
+                ui.label(
+                    RichText::new("Pour lisser la forme elle-même : « Lissage final des quads » dans Avancé.")
+                        .small()
+                        .color(TEXT_WEAK),
+                );
+                // Changement immédiat sur le résultat déjà calculé (pas besoin de remailler).
+                if self.opts.shading != before
+                    && let Some(r) = &self.result
+                {
+                    let mut m = (**r).clone();
+                    m.look.shading = self.opts.shading;
+                    self.result = Some(Arc::new(m));
+                    if self.show == Show::Result {
+                        self.viewer.set_mesh(self.result.as_deref());
+                    }
+                }
             });
 
             section(ui, "Textures", true, |ui| {

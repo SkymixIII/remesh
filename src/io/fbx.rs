@@ -269,31 +269,47 @@ pub fn save(path: &Path, mesh: &PolyMesh) -> Result<()> {
     let mut extra_objects: Vec<Node> = Vec::new();
     let mut extra_conns: Vec<Node> = Vec::new();
     let (mut n_mat, mut n_tex) = (0, 0);
-    if let Some(t) = super::textured(mesh) {
-        let files = super::write_texture_files(path, t.materials)?;
-        let vn = mesh.vertex_normals();
-        let normals: Vec<f64> =
-            mesh.faces.iter().flatten().flat_map(|&v| [vn[v as usize].x, vn[v as usize].y, vn[v as usize].z]).collect();
+    let elem = |kind: &'static str, name: &str, mapping: &str, reference: &str, data: Vec<Node>| {
+        let mut ch = vec![
+            node("Version", vec![Prop::I32(101)], vec![]),
+            node("Name", vec![s(name)], vec![]),
+            node("MappingInformationType", vec![s(mapping)], vec![]),
+            node("ReferenceInformationType", vec![s(reference)], vec![]),
+        ];
+        ch.extend(data);
+        node(kind, vec![Prop::I32(0)], ch)
+    };
+    let le = |kind: &str| {
+        node(
+            "LayerElement",
+            vec![],
+            vec![node("Type", vec![s(kind)], vec![]), node("TypedIndex", vec![Prop::I32(0)], vec![])],
+        )
+    };
+    // Normales par coin (ombrage lisse, net ou automatique) et lissage par face.
+    let normals: Vec<f64> = mesh.corner_normals().iter().flatten().flat_map(|n| [n.x, n.y, n.z]).collect();
+    layers.push(elem(
+        "LayerElementNormal",
+        "",
+        "ByPolygonVertex",
+        "Direct",
+        vec![node("Normals", vec![Prop::ArrF64(normals)], vec![])],
+    ));
+    let smooth = (mesh.look.shading != crate::mesh::Shading::Flat) as i32;
+    layers.push(elem(
+        "LayerElementSmoothing",
+        "",
+        "ByPolygon",
+        "Direct",
+        vec![node("Smoothing", vec![Prop::ArrI32(vec![smooth; mesh.faces.len()])], vec![])],
+    ));
+    let mut layer_children =
+        vec![node("Version", vec![Prop::I32(100)], vec![]), le("LayerElementNormal"), le("LayerElementSmoothing")];
+    let tex = super::textured(mesh);
+    if let Some(t) = &tex {
         let uv: Vec<f64> = t.uv.iter().flatten().flat_map(|q| [q[0] as f64, q[1] as f64]).collect();
         let uv_index: Vec<i32> = (0..uv.len() as i32 / 2).collect();
         let mats: Vec<i32> = t.face_material.iter().map(|&m| m as i32).collect();
-        let elem = |kind: &'static str, name: &str, mapping: &str, reference: &str, data: Vec<Node>| {
-            let mut ch = vec![
-                node("Version", vec![Prop::I32(101)], vec![]),
-                node("Name", vec![s(name)], vec![]),
-                node("MappingInformationType", vec![s(mapping)], vec![]),
-                node("ReferenceInformationType", vec![s(reference)], vec![]),
-            ];
-            ch.extend(data);
-            node(kind, vec![Prop::I32(0)], ch)
-        };
-        layers.push(elem(
-            "LayerElementNormal",
-            "",
-            "ByPolygonVertex",
-            "Direct",
-            vec![node("Normals", vec![Prop::ArrF64(normals)], vec![])],
-        ));
         layers.push(elem(
             "LayerElementUV",
             "UVMap",
@@ -308,23 +324,11 @@ pub fn save(path: &Path, mesh: &PolyMesh) -> Result<()> {
             "IndexToDirect",
             vec![node("Materials", vec![Prop::ArrI32(mats)], vec![])],
         ));
-        let le = |kind: &str| {
-            node(
-                "LayerElement",
-                vec![],
-                vec![node("Type", vec![s(kind)], vec![]), node("TypedIndex", vec![Prop::I32(0)], vec![])],
-            )
-        };
-        layers.push(node(
-            "Layer",
-            vec![Prop::I32(0)],
-            vec![
-                node("Version", vec![Prop::I32(100)], vec![]),
-                le("LayerElementNormal"),
-                le("LayerElementUV"),
-                le("LayerElementMaterial"),
-            ],
-        ));
+        layer_children.extend([le("LayerElementUV"), le("LayerElementMaterial")]);
+    }
+    layers.push(node("Layer", vec![Prop::I32(0)], layer_children));
+    if let Some(t) = tex {
+        let files = super::write_texture_files(path, t.materials)?;
         let dir = path.parent().unwrap_or(Path::new("."));
         let dir = std::fs::canonicalize(dir).unwrap_or(dir.to_path_buf());
         let mut next_id: i64 = 2_000_000;
