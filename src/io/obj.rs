@@ -126,46 +126,60 @@ pub fn save(path: &Path, mesh: &PolyMesh) -> Result<()> {
     for p in &mesh.positions {
         writeln!(w, "v {:.6} {:.6} {:.6}", p.x, p.y, p.z)?;
     }
-    let Some(t) = tex else {
-        for f in &mesh.faces {
-            write!(w, "f")?;
-            for &i in f {
-                write!(w, " {}", i + 1)?;
-            }
-            writeln!(w)?;
-        }
-        w.flush()?;
-        return Ok(());
-    };
-    for n in mesh.vertex_normals() {
-        writeln!(w, "vn {:.5} {:.5} {:.5}", n.x, n.y, n.z)?;
-    }
-    // Coordonnées de texture, en partageant les valeurs identiques.
-    let mut ids: crate::math::HashMap<[u32; 2], usize> = Default::default();
-    let mut vt: Vec<Vec<usize>> = Vec::with_capacity(mesh.faces.len());
-    for fuv in t.uv {
-        vt.push(
-            fuv.iter()
-                .map(|q| {
-                    let n = ids.len();
-                    let id = *ids.entry([q[0].to_bits(), q[1].to_bits()]).or_insert(n);
-                    if id == n {
-                        writeln!(w, "vt {:.6} {:.6}", q[0], q[1])?;
+    // Normales par coin (ombrage lisse, net ou automatique), en partageant les identiques.
+    let mut nids: crate::math::HashMap<[u32; 3], usize> = Default::default();
+    let mut vn: Vec<Vec<usize>> = Vec::with_capacity(mesh.faces.len());
+    for fnrm in mesh.corner_normals() {
+        vn.push(
+            fnrm.iter()
+                .map(|n| {
+                    let n = [n.x as f32, n.y as f32, n.z as f32];
+                    let k = nids.len();
+                    let id = *nids.entry(n.map(|c| ((c * 1e5).round() as i32) as u32)).or_insert(k);
+                    if id == k {
+                        writeln!(w, "vn {:.5} {:.5} {:.5}", n[0], n[1], n[2])?;
                     }
                     Ok(id + 1)
                 })
                 .collect::<Result<_>>()?,
         );
     }
+    // Coordonnées de texture, en partageant les valeurs identiques.
+    let mut vt: Vec<Vec<usize>> = Vec::new();
+    if let Some(t) = &tex {
+        let mut ids: crate::math::HashMap<[u32; 2], usize> = Default::default();
+        for fuv in t.uv {
+            vt.push(
+                fuv.iter()
+                    .map(|q| {
+                        let n = ids.len();
+                        let id = *ids.entry([q[0].to_bits(), q[1].to_bits()]).or_insert(n);
+                        if id == n {
+                            writeln!(w, "vt {:.6} {:.6}", q[0], q[1])?;
+                        }
+                        Ok(id + 1)
+                    })
+                    .collect::<Result<_>>()?,
+            );
+        }
+    }
+    let smooth = mesh.look.shading != crate::mesh::Shading::Flat;
+    writeln!(w, "s {}", if smooth { "1" } else { "off" })?;
     let mut current = u32::MAX;
     for (fi, f) in mesh.faces.iter().enumerate() {
-        if t.face_material[fi] != current {
+        if let Some(t) = &tex
+            && t.face_material[fi] != current
+        {
             current = t.face_material[fi];
             writeln!(w, "usemtl {}", mtl_ident(&t.materials[current as usize], current as usize))?;
         }
         write!(w, "f")?;
         for (k, &i) in f.iter().enumerate() {
-            write!(w, " {}/{}/{}", i + 1, vt[fi][k], i + 1)?;
+            if tex.is_some() {
+                write!(w, " {}/{}/{}", i + 1, vt[fi][k], vn[fi][k])?;
+            } else {
+                write!(w, " {}//{}", i + 1, vn[fi][k])?;
+            }
         }
         writeln!(w)?;
     }

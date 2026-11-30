@@ -1,7 +1,7 @@
 use super::file_name;
 use crate::math::HashMap;
 use crate::math::Vec3;
-use crate::mesh::{Image, Material, PolyMesh, bbox};
+use crate::mesh::{Image, Material, PolyMesh};
 use crate::texture;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
@@ -563,105 +563,92 @@ pub fn save_glb(path: &Path, mesh: &PolyMesh) -> Result<()> {
     let mut materials = Vec::new();
     let mut textures = Vec::new();
     let mut images = Vec::new();
-    match super::textured(mesh) {
-        None => {
-            let tri = mesh.triangulate();
-            let mut pos = Vec::new();
-            for p in &tri.positions {
-                f32s(&mut pos, &[p.x as f32, p.y as f32, p.z as f32]);
+    let tex = super::textured(mesh);
+    let corner_normals = mesh.corner_normals();
+    let groups = tex.as_ref().map_or(1, |t| t.materials.len());
+    // Un sommet glTF = (position, normale, UV) : on duplique les sommets sur les coutures
+    // d'UV et sur les arêtes vives. Un groupe de triangles par matériau.
+    for mi in 0..groups {
+        let mut ids: crate::math::HashMap<(u32, [u32; 2], [u32; 3]), u32> = Default::default();
+        let (mut pos, mut nor, mut uv, mut idx) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        let mut count = 0u32;
+        let mut n_idx = 0usize;
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            if tex.as_ref().is_some_and(|t| t.face_material[fi] as usize != mi) {
+                continue;
             }
-            let idx: Vec<u8> = tri.tris.iter().flatten().flat_map(|i| i.to_le_bytes()).collect();
-            let (lo, hi) = bbox(&tri.positions);
-            let pv = push_view(&mut bin, &pos, Some(34962));
-            let iv = push_view(&mut bin, &idx, Some(34963));
-            accessors.push(serde_json::json!({"bufferView": pv, "componentType": 5126, "count": tri.positions.len(), "type": "VEC3",
-                "min": [lo.x as f32, lo.y as f32, lo.z as f32], "max": [hi.x as f32, hi.y as f32, hi.z as f32]}));
-            accessors.push(serde_json::json!({"bufferView": iv, "componentType": 5125, "count": tri.tris.len() * 3, "type": "SCALAR"}));
-            primitives.push(serde_json::json!({"attributes": {"POSITION": 0}, "indices": 1, "mode": 4}));
-        }
-        Some(t) => {
-            let normals = mesh.vertex_normals();
-            // Un sommet glTF = (position, UV) : on duplique les sommets sur les coutures UV.
-            for (mi, m) in t.materials.iter().enumerate() {
-                let mut ids: crate::math::HashMap<(u32, [u32; 2]), u32> = Default::default();
-                let (mut pos, mut nor, mut uv, mut idx) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-                let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-                let mut count = 0u32;
-                let mut n_idx = 0usize;
-                for (fi, f) in mesh.faces.iter().enumerate() {
-                    if t.face_material[fi] as usize != mi {
-                        continue;
-                    }
-                    let corner: Vec<u32> = f
-                        .iter()
-                        .zip(&t.uv[fi])
-                        .map(|(&v, q)| {
-                            *ids.entry((v, [q[0].to_bits(), q[1].to_bits()])).or_insert_with(|| {
-                                let p = mesh.positions[v as usize];
-                                let p = [p.x as f32, p.y as f32, p.z as f32];
-                                for d in 0..3 {
-                                    lo[d] = lo[d].min(p[d]);
-                                    hi[d] = hi[d].max(p[d]);
-                                }
-                                let n = normals[v as usize];
-                                f32s(&mut pos, &p);
-                                f32s(&mut nor, &[n.x as f32, n.y as f32, n.z as f32]);
-                                // glTF : v = 0 en haut de l'image.
-                                f32s(&mut uv, &[q[0], 1.0 - q[1]]);
-                                count += 1;
-                                count - 1
-                            })
-                        })
-                        .collect();
-                    for k in 1..corner.len().saturating_sub(1) {
-                        for i in [corner[0], corner[k], corner[k + 1]] {
-                            idx.extend_from_slice(&i.to_le_bytes());
+            let corner: Vec<u32> = f
+                .iter()
+                .enumerate()
+                .map(|(k, &v)| {
+                    let q = tex.as_ref().map_or([0.0; 2], |t| t.uv[fi][k]);
+                    let n = corner_normals[fi][k];
+                    let n = [n.x as f32, n.y as f32, n.z as f32];
+                    *ids.entry((v, q.map(f32::to_bits), n.map(f32::to_bits))).or_insert_with(|| {
+                        let p = mesh.positions[v as usize];
+                        let p = [p.x as f32, p.y as f32, p.z as f32];
+                        for d in 0..3 {
+                            lo[d] = lo[d].min(p[d]);
+                            hi[d] = hi[d].max(p[d]);
                         }
-                        n_idx += 3;
-                    }
+                        f32s(&mut pos, &p);
+                        f32s(&mut nor, &n);
+                        // glTF : v = 0 en haut de l'image.
+                        f32s(&mut uv, &[q[0], 1.0 - q[1]]);
+                        count += 1;
+                        count - 1
+                    })
+                })
+                .collect();
+            for k in 1..corner.len().saturating_sub(1) {
+                for i in [corner[0], corner[k], corner[k + 1]] {
+                    idx.extend_from_slice(&i.to_le_bytes());
                 }
-                if n_idx == 0 {
-                    continue;
-                }
-                let a = accessors.len();
-                let pv = push_view(&mut bin, &pos, Some(34962));
-                accessors.push(serde_json::json!({"bufferView": pv, "componentType": 5126, "count": count, "type": "VEC3", "min": lo, "max": hi}));
-                let nv = push_view(&mut bin, &nor, Some(34962));
-                accessors
-                    .push(serde_json::json!({"bufferView": nv, "componentType": 5126, "count": count, "type": "VEC3"}));
-                let uvv = push_view(&mut bin, &uv, Some(34962));
-                accessors.push(
-                    serde_json::json!({"bufferView": uvv, "componentType": 5126, "count": count, "type": "VEC2"}),
-                );
-                let iv = push_view(&mut bin, &idx, Some(34963));
-                accessors.push(
-                    serde_json::json!({"bufferView": iv, "componentType": 5125, "count": n_idx, "type": "SCALAR"}),
-                );
-
-                let mut pbr =
-                    serde_json::json!({"baseColorFactor": m.color, "metallicFactor": 0.0, "roughnessFactor": 1.0});
-                let mut mat = serde_json::json!({"name": m.name, "doubleSided": false});
-                let mut add_image = |img: &crate::mesh::Image, bin: &mut Vec<u8>| -> Result<usize> {
-                    let png = crate::texture::encode_png(img)?;
-                    let v = push_view(bin, &png, None);
-                    images.push(serde_json::json!({"bufferView": v, "mimeType": "image/png"}));
-                    textures.push(serde_json::json!({"sampler": 0, "source": images.len() - 1}));
-                    Ok(textures.len() - 1)
-                };
-                if let Some(img) = &m.texture {
-                    pbr["baseColorTexture"] = serde_json::json!({"index": add_image(img, &mut bin)?});
-                }
-                if let Some(img) = &m.normal_map {
-                    mat["normalTexture"] = serde_json::json!({"index": add_image(img, &mut bin)?});
-                }
-                mat["pbrMetallicRoughness"] = pbr;
-                materials.push(mat);
-                primitives.push(serde_json::json!({
-                    "attributes": {"POSITION": a, "NORMAL": a + 1, "TEXCOORD_0": a + 2},
-                    "indices": a + 3, "mode": 4, "material": materials.len() - 1
-                }));
+                n_idx += 3;
             }
         }
+        if n_idx == 0 {
+            continue;
+        }
+        let a = accessors.len();
+        let pv = push_view(&mut bin, &pos, Some(34962));
+        accessors.push(
+            serde_json::json!({"bufferView": pv, "componentType": 5126, "count": count, "type": "VEC3", "min": lo, "max": hi}),
+        );
+        let nv = push_view(&mut bin, &nor, Some(34962));
+        accessors.push(serde_json::json!({"bufferView": nv, "componentType": 5126, "count": count, "type": "VEC3"}));
+        let mut prim = serde_json::json!({"attributes": {"POSITION": a, "NORMAL": a + 1}, "mode": 4});
+        if let Some(t) = &tex {
+            let uvv = push_view(&mut bin, &uv, Some(34962));
+            prim["attributes"]["TEXCOORD_0"] = accessors.len().into();
+            accessors
+                .push(serde_json::json!({"bufferView": uvv, "componentType": 5126, "count": count, "type": "VEC2"}));
+            let m = &t.materials[mi];
+            let mut pbr =
+                serde_json::json!({"baseColorFactor": m.color, "metallicFactor": 0.0, "roughnessFactor": 1.0});
+            let mut mat = serde_json::json!({"name": m.name, "doubleSided": false});
+            let mut add_image = |img: &crate::mesh::Image, bin: &mut Vec<u8>| -> Result<usize> {
+                let png = crate::texture::encode_png(img)?;
+                let v = push_view(bin, &png, None);
+                images.push(serde_json::json!({"bufferView": v, "mimeType": "image/png"}));
+                textures.push(serde_json::json!({"sampler": 0, "source": images.len() - 1}));
+                Ok(textures.len() - 1)
+            };
+            if let Some(img) = &m.texture {
+                pbr["baseColorTexture"] = serde_json::json!({"index": add_image(img, &mut bin)?});
+            }
+            if let Some(img) = &m.normal_map {
+                mat["normalTexture"] = serde_json::json!({"index": add_image(img, &mut bin)?});
+            }
+            mat["pbrMetallicRoughness"] = pbr;
+            materials.push(mat);
+            prim["material"] = (materials.len() - 1).into();
+        }
+        let iv = push_view(&mut bin, &idx, Some(34963));
+        prim["indices"] = accessors.len().into();
+        accessors.push(serde_json::json!({"bufferView": iv, "componentType": 5125, "count": n_idx, "type": "SCALAR"}));
+        primitives.push(prim);
     }
     while !bin.len().is_multiple_of(4) {
         bin.push(0);

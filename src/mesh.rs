@@ -24,6 +24,18 @@ impl Default for Material {
     }
 }
 
+/// Ombrage des faces, comme « Shade Smooth / Flat / Auto Smooth » dans Blender.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Shading {
+    /// Lisse : normales moyennées aux sommets.
+    #[default]
+    Smooth,
+    /// Net : chaque face a sa propre normale (facettes visibles).
+    Flat,
+    /// Lisse, sauf aux arêtes dont l'angle dépasse cette valeur (en degrés), qui restent vives.
+    Auto(f32),
+}
+
 /// Apparence d'un maillage : UV, matériaux, couleurs de sommets. Tout est optionnel.
 #[derive(Clone, Debug, Default)]
 pub struct Appearance {
@@ -35,6 +47,7 @@ pub struct Appearance {
     pub materials: Vec<Material>,
     /// Couleur de chaque sommet en linéaire (vide si aucune).
     pub vertex_colors: Vec<[f32; 3]>,
+    pub shading: Shading,
 }
 
 impl Appearance {
@@ -104,6 +117,64 @@ impl PolyMesh {
                 if u == Vec3::ZERO { Vec3::new(0.0, 1.0, 0.0) } else { u }
             })
             .collect()
+    }
+
+    /// Normale de chaque face, non normalisée (sa longueur vaut deux fois l'aire).
+    fn face_normals_weighted(&self) -> Vec<Vec3> {
+        self.faces
+            .iter()
+            .map(|f| {
+                let k = f.len();
+                let mut n = Vec3::ZERO;
+                for e in 0..k {
+                    n += self.positions[f[e] as usize].cross(self.positions[f[(e + 1) % k] as usize]);
+                }
+                n
+            })
+            .collect()
+    }
+
+    /// Normale de chaque coin de chaque face, selon l'ombrage choisi (`look.shading`).
+    pub fn corner_normals(&self) -> Vec<Vec<Vec3>> {
+        let unit = |v: Vec3| {
+            let u = v.normalized();
+            if u == Vec3::ZERO { Vec3::new(0.0, 1.0, 0.0) } else { u }
+        };
+        let fnw = self.face_normals_weighted();
+        match self.look.shading {
+            Shading::Flat => self.faces.iter().zip(&fnw).map(|(f, &n)| vec![unit(n); f.len()]).collect(),
+            Shading::Smooth => {
+                let vn = self.vertex_normals();
+                self.faces.iter().map(|f| f.iter().map(|&v| vn[v as usize]).collect()).collect()
+            }
+            Shading::Auto(deg) => {
+                let cos = (deg.clamp(0.0, 180.0) as f64).to_radians().cos();
+                let fnu: Vec<Vec3> = fnw.iter().map(|&n| unit(n)).collect();
+                let mut vf: Vec<Vec<u32>> = vec![Vec::new(); self.positions.len()];
+                for (fi, f) in self.faces.iter().enumerate() {
+                    for &v in f {
+                        vf[v as usize].push(fi as u32);
+                    }
+                }
+                self.faces
+                    .iter()
+                    .enumerate()
+                    .map(|(fi, f)| {
+                        f.iter()
+                            .map(|&v| {
+                                let mut n = Vec3::ZERO;
+                                for &g in &vf[v as usize] {
+                                    if fnu[g as usize].dot(fnu[fi]) >= cos - 1e-9 {
+                                        n += fnw[g as usize];
+                                    }
+                                }
+                                unit(n)
+                            })
+                            .collect()
+                    })
+                    .collect()
+            }
+        }
     }
 
     /// Nombre de faces par nombre de côtés : (triangles, quads, autres).

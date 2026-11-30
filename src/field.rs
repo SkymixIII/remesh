@@ -28,6 +28,8 @@ pub struct Level {
     pub colors: Vec<Vec<u32>>,
     pub q: Vec<Vec3>,
     pub o: Vec<Vec3>,
+    /// Taille de quad voulue en chaque sommet.
+    pub s: Vec<f64>,
 }
 
 impl Level {
@@ -109,7 +111,18 @@ pub fn finest_level(mesh: &TriMesh, normal_smoothing: usize) -> Level {
     }
     let area = mesh.vertex_areas();
     let colors = greedy_coloring(&start, &adj);
-    Level { p: mesh.positions.clone(), n, area, start, adj, children: Vec::new(), colors, q: Vec::new(), o: Vec::new() }
+    Level {
+        p: mesh.positions.clone(),
+        n,
+        area,
+        start,
+        adj,
+        children: Vec::new(),
+        colors,
+        q: Vec::new(),
+        o: Vec::new(),
+        s: Vec::new(),
+    }
 }
 
 /// Construit un niveau plus grossier en fusionnant des paires de sommets voisins.
@@ -191,7 +204,7 @@ fn coarsen(fine: &Level) -> (Level, Vec<u32>) {
         .collect();
     let (start, adj) = csr_from_lists(lists);
     let colors = greedy_coloring(&start, &adj);
-    (Level { p, n: nn, area, start, adj, children, colors, q: Vec::new(), o: Vec::new() }, parent)
+    (Level { p, n: nn, area, start, adj, children, colors, q: Vec::new(), o: Vec::new(), s: Vec::new() }, parent)
 }
 
 pub fn build_hierarchy(finest: Level) -> Vec<Level> {
@@ -270,18 +283,19 @@ pub fn compat_position(
     n1: Vec3,
     q1: Vec3,
     o1: Vec3,
-    scale: f64,
+    s0: f64,
+    s1: f64,
 ) -> (Vec3, Vec3) {
     let t0 = n0.cross(q0);
     let t1 = n1.cross(q1);
     let mid = middle_point(p0, n0, p1, n1);
-    let o0p = position_floor(o0, q0, t0, mid, scale);
-    let o1p = position_floor(o1, q1, t1, mid, scale);
+    let o0p = position_floor(o0, q0, t0, mid, s0);
+    let o1p = position_floor(o1, q1, t1, mid, s1);
     let mut best = (f64::INFINITY, o0p, o1p);
     for i in 0..4 {
-        let a = o0p + (q0 * ((i & 1) as f64) + t0 * (((i & 2) >> 1) as f64)) * scale;
+        let a = o0p + (q0 * ((i & 1) as f64) + t0 * (((i & 2) >> 1) as f64)) * s0;
         for j in 0..4 {
-            let b = o1p + (q1 * ((j & 1) as f64) + t1 * (((j & 2) >> 1) as f64)) * scale;
+            let b = o1p + (q1 * ((j & 1) as f64) + t1 * (((j & 2) >> 1) as f64)) * s1;
             let c = (a - b).norm2();
             if c < best.0 {
                 best = (c, a, b);
@@ -312,14 +326,15 @@ fn smooth_orientation_at(l: &Level, i: usize) -> Vec3 {
     if s == Vec3::ZERO { l.q[i] } else { s }
 }
 
-fn smooth_position_at(l: &Level, i: usize, scale: f64) -> Vec3 {
+fn smooth_position_at(l: &Level, i: usize) -> Vec3 {
     let (pi, ni, qi) = (l.p[i], l.n[i], l.q[i]);
+    let scale = l.s[i];
     let mut sum = l.o[i];
     let mut wsum = 0.0f64;
     for &(j, w) in l.neighbors(i) {
         let j = j as usize;
         let w = w as f64;
-        let (a, b) = compat_position(pi, ni, qi, sum, l.p[j], l.n[j], l.q[j], l.o[j], scale);
+        let (a, b) = compat_position(pi, ni, qi, sum, l.p[j], l.n[j], l.q[j], l.o[j], scale, l.s[j]);
         sum = (a * wsum + b * w) / (wsum + w);
         wsum += w;
         sum -= ni * ni.dot(sum - pi);
@@ -374,13 +389,14 @@ pub fn solve_orientation(levels: &mut [Level], iterations: usize, rng: &mut Rng)
     }
 }
 
-pub fn solve_position(levels: &mut [Level], scale: f64, iterations: usize, rng: &mut Rng) {
+/// Les tailles de quad (`Level::s`) doivent être remplies avant (voir `set_scales`).
+pub fn solve_position(levels: &mut [Level], iterations: usize, rng: &mut Rng) {
     let top = levels.len() - 1;
     {
         let l = &mut levels[top];
         l.o = (0..l.len())
             .map(|i| {
-                let (p, n, q) = (l.p[i], l.n[i], l.q[i]);
+                let (p, n, q, scale) = (l.p[i], l.n[i], l.q[i], l.s[i]);
                 let t = n.cross(q);
                 let o = p + q * ((rng.next_f64() - 0.5) * scale) + t * ((rng.next_f64() - 0.5) * scale);
                 position_round(o, q, t, p, scale)
@@ -398,13 +414,164 @@ pub fn solve_position(levels: &mut [Level], scale: f64, iterations: usize, rng: 
                     let (p, n, q) = (fine.p[k], fine.n[k], fine.q[k]);
                     let o = coarse.o[c];
                     let o = o - n * n.dot(o - p);
-                    fine.o[k] = position_round(o, q, n.cross(q), p, scale);
+                    fine.o[k] = position_round(o, q, n.cross(q), p, fine.s[k]);
                 }
             }
         }
         let l = &mut levels[li];
         for _ in 0..iterations {
-            sweep(l, false, |l, i| smooth_position_at(l, i, scale));
+            sweep(l, false, smooth_position_at);
+        }
+    }
+}
+
+// --- Taille des quads -------------------------------------------------------
+
+/// Remplit la taille de quad voulue à chaque niveau.
+///
+/// Sans adaptation (`adaptive` = 0), c'est `scale` partout. Sinon, les quads sont plus petits
+/// là où la surface tourne vite (arêtes vives, zones très courbées) et plus grands sur les
+/// parties plates, en gardant à peu près le même nombre total de faces.
+/// Renvoie le rapport (plus petite taille / `scale`).
+pub fn set_scales(levels: &mut [Level], scale: f64, adaptive: f64) -> f64 {
+    let fine_len = levels[0].len();
+    let mut f = vec![1.0f64; fine_len];
+    if adaptive > 0.0 {
+        f = adaptive_factors(levels, scale, adaptive);
+    }
+    let fmin = f.iter().copied().fold(1.0, f64::min);
+    levels[0].s = f.iter().map(|&x| x * scale).collect();
+    // Niveaux grossiers : moyenne des enfants.
+    for li in 1..levels.len() {
+        let (fine, coarse) = levels.split_at_mut(li);
+        let (fine, coarse) = (&fine[li - 1], &mut coarse[0]);
+        coarse.s = coarse
+            .children
+            .iter()
+            .map(|ch| {
+                let (mut sum, mut k) = (0.0, 0.0);
+                for &c in ch.iter().filter(|&&c| c != u32::MAX) {
+                    sum += fine.s[c as usize];
+                    k += 1.0;
+                }
+                if k > 0.0 { sum / k } else { scale }
+            })
+            .collect();
+    }
+    fmin
+}
+
+/// Facteur de taille (autour de 1) pour chaque sommet du niveau le plus fin.
+fn adaptive_factors(levels: &[Level], scale: f64, adaptive: f64) -> Vec<f64> {
+    // 1. Courbure mesurée au niveau dont l'espacement des sommets est proche de la taille des
+    //    quads : les normales y sont moyennées à la bonne échelle (le bruit du scan disparaît).
+    let spacing = |l: &Level| {
+        let (mut sum, mut k) = (0.0, 0.0);
+        for i in (0..l.len()).step_by((l.len() / 2000).max(1)) {
+            for &(j, _) in l.neighbors(i) {
+                sum += (l.p[i] - l.p[j as usize]).norm();
+                k += 1.0;
+            }
+        }
+        if k > 0.0 { sum / k } else { f64::INFINITY }
+    };
+    let mut li = 0;
+    while li + 1 < levels.len() && spacing(&levels[li + 1]) < scale * 0.5 {
+        li += 1;
+    }
+    let l = &levels[li];
+    let mut curv: Vec<f64> = (0..l.len())
+        .map(|i| {
+            let mut c = 0.0f64;
+            for &(j, _) in l.neighbors(i) {
+                let j = j as usize;
+                let d = (l.p[i] - l.p[j]).norm();
+                if d > 0.0 {
+                    // Angle entre les normales par unité de longueur, ramené à la taille d'un quad.
+                    let ang = l.n[i].dot(l.n[j]).clamp(-1.0, 1.0).acos();
+                    c = c.max(ang / d * scale);
+                }
+            }
+            c
+        })
+        .collect();
+    // 2. Lissage : la taille doit varier doucement pour que les quads se raccordent.
+    for _ in 0..4 {
+        curv = (0..l.len())
+            .map(|i| {
+                let (mut sum, mut w) = (curv[i], 1.0);
+                for &(j, _) in l.neighbors(i) {
+                    sum += curv[j as usize];
+                    w += 1.0;
+                }
+                sum / w
+            })
+            .collect();
+    }
+    // 3. Retour au niveau le plus fin.
+    for k in (0..li).rev() {
+        let coarse = &levels[k + 1];
+        let mut fine = vec![0.0; levels[k].len()];
+        for (c, ch) in coarse.children.iter().enumerate() {
+            for &x in ch.iter().filter(|&&x| x != u32::MAX) {
+                fine[x as usize] = curv[c];
+            }
+        }
+        curv = fine;
+    }
+    let fl = &levels[0];
+    for _ in 0..3 {
+        curv = (0..fl.len())
+            .map(|i| {
+                let (mut sum, mut w) = (curv[i], 1.0);
+                for &(j, _) in fl.neighbors(i) {
+                    sum += curv[j as usize];
+                    w += 1.0;
+                }
+                sum / w
+            })
+            .collect();
+    }
+    // 4. Taille relative ~ (courbure / courbure moyenne)^(-force) : avec la force maximale,
+    //    la taille est inversement proportionnelle à la courbure.
+    let total: f64 = fl.area.iter().sum::<f64>().max(1e-30);
+    let mean = curv.iter().zip(&fl.area).map(|(c, a)| c * a).sum::<f64>() / total;
+    let mut f: Vec<f64> = curv.iter().map(|&c| (c / mean.max(1e-12)).clamp(0.05, 20.0).powf(-adaptive)).collect();
+    // 5. Même nombre de faces qu'en mode uniforme (faces ~ somme(aire / taille²)), avec des
+    //    tailles bornées entre 1/4 et 4 fois la taille moyenne.
+    for it in 0..4 {
+        let faces: f64 = f.iter().zip(&fl.area).map(|(s, a)| a / (s * s)).sum();
+        let c = (faces / total).sqrt();
+        for s in &mut f {
+            *s = (*s * c).clamp(0.25, 4.0);
+        }
+        if it < 3 {
+            limit_gradient(fl, &mut f, 0.25 / scale);
+        }
+    }
+    f
+}
+
+/// Empêche la taille de varier trop vite : entre deux points distants de d, la taille
+/// (relative) ne change pas de plus de `g * d`. Sinon l'extraction des quads échoue aux
+/// transitions (trous, sommets de valence élevée). Parcours de Dijkstra depuis les petites tailles.
+fn limit_gradient(l: &Level, f: &mut [f64], g: f64) {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let key = |x: f64| Reverse(x.to_bits());
+    let mut heap: BinaryHeap<(Reverse<u64>, u32)> = (0..l.len()).map(|i| (key(f[i]), i as u32)).collect();
+    while let Some((Reverse(b), i)) = heap.pop() {
+        let i = i as usize;
+        if f64::from_bits(b) > f[i] {
+            continue;
+        }
+        for &(j, _) in l.neighbors(i) {
+            let j = j as usize;
+            let cand = f[i] + g * (l.p[i] - l.p[j]).norm();
+            if cand < f[j] {
+                f[j] = cand;
+                heap.push((key(cand), j as u32));
+            }
         }
     }
 }

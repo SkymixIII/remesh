@@ -28,6 +28,11 @@ pub struct Options {
     pub weld: f64,
     pub min_component: f64,
     pub seed: u64,
+    /// Densité adaptative (0 = taille uniforme, 1 = forte) : petits quads dans les zones
+    /// anguleuses ou très courbées, grands quads sur les zones plates.
+    pub adaptive: f64,
+    /// Ombrage du résultat (lisse, net, ou automatique selon l'angle des arêtes).
+    pub shading: mesh::Shading,
     /// Transférer la couleur du scan (texture, matériaux, couleurs de sommets) sur le résultat.
     pub textures: bool,
     /// Côté de la texture générée, en pixels.
@@ -48,6 +53,8 @@ impl Default for Options {
             weld: 1e-6,
             min_component: 0.01,
             seed: 1,
+            adaptive: 0.0,
+            shading: mesh::Shading::Auto(30.0),
             textures: true,
             texture_size: 2048,
             normal_map: true,
@@ -85,7 +92,10 @@ pub fn remesh(input: &PolyMesh, opts: &Options, log: &dyn Fn(String)) -> anyhow:
     let scale = if opts.quad_dominant { target_scale } else { 2.0 * target_scale };
 
     let t = Instant::now();
-    let splits = clean::subdivide_long_edges(&mut tri, scale * 0.5);
+    // En mode adaptatif, les plus petits quads sont souvent 2 à 3x plus petits : on raffine plus.
+    let adaptive = opts.adaptive.clamp(0.0, 1.0);
+    let min_size = scale / (1.0 + 1.5 * adaptive);
+    let splits = clean::subdivide_long_edges(&mut tri, min_size * 0.5);
     if splits > 0 {
         log(format!("Raffinement  : {splits} arêtes trop longues coupées ({:.2} s)", t.elapsed().as_secs_f64()));
     }
@@ -105,18 +115,24 @@ pub fn remesh(input: &PolyMesh, opts: &Options, log: &dyn Fn(String)) -> anyhow:
     field::solve_orientation(&mut levels, opts.iterations, &mut rng);
     log(format!("Orientation  : {:.2} s", t.elapsed().as_secs_f64()));
     let t = Instant::now();
-    field::solve_position(&mut levels, scale, opts.iterations, &mut rng);
+    let fmin = field::set_scales(&mut levels, scale, adaptive);
+    if adaptive > 0.0 {
+        log(format!("Densité      : plus petits quads à {:.0} % de la taille moyenne", fmin * 100.0));
+    }
+    field::solve_position(&mut levels, opts.iterations, &mut rng);
     log(format!("Position     : {:.2} s", t.elapsed().as_secs_f64()));
 
     let t = Instant::now();
     let boundary = clean::boundary_vertices(&tri);
-    let mut out = extract::extract(&levels[0], scale, &boundary, opts.quad_dominant);
+    let mut out = extract::extract(&levels[0], &boundary, opts.quad_dominant);
     if !opts.quad_dominant {
         out = extract::subdivide_to_quads(&out);
     }
     let grid = project::TriGrid::new(&tri);
     project::relax_and_project(&mut out, &grid, opts.relax);
     log(format!("Extraction   : {:.2} s", t.elapsed().as_secs_f64()));
+
+    out.look.shading = opts.shading;
 
     if opts.textures && input.look.has_color() {
         let t = Instant::now();
@@ -133,6 +149,7 @@ pub fn remesh(input: &PolyMesh, opts: &Options, log: &dyn Fn(String)) -> anyhow:
                 normal_map: baked.normal.map(std::sync::Arc::new),
             }],
             vertex_colors: Vec::new(),
+            shading: opts.shading,
         };
         log(format!("Textures     : {size} x {size} px ({:.2} s)", t.elapsed().as_secs_f64()));
     }
@@ -304,5 +321,90 @@ mod tests {
             assert_eq!(tex.width(), 256, "{ext}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Écart-type relatif de la longueur des arêtes.
+    fn edge_length_spread(m: &PolyMesh) -> f64 {
+        let l: Vec<f64> = m
+            .faces
+            .iter()
+            .flat_map(|f| {
+                (0..f.len()).map(|e| (m.positions[f[e] as usize] - m.positions[f[(e + 1) % f.len()] as usize]).norm())
+            })
+            .collect();
+        let mean = l.iter().sum::<f64>() / l.len() as f64;
+        (l.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / l.len() as f64).sqrt() / mean
+    }
+
+    #[test]
+    fn adaptive_density_follows_curvature() {
+        // Ellipsoïde allongé : bouts très courbés, flancs presque plats.
+        let mut input = sphere(60, 120);
+        for p in &mut input.positions {
+            p.x *= 4.0;
+        }
+        let uniform = remesh(&input, &Options { faces: 1500, ..Default::default() }, &|_| {}).unwrap();
+        let adaptive = remesh(&input, &Options { faces: 1500, adaptive: 1.0, ..Default::default() }, &|_| {}).unwrap();
+        let (t, _, o) = adaptive.face_stats();
+        assert_eq!((t, o), (0, 0), "que des quads");
+        assert!(edge_counts(&adaptive).values().all(|&c| c == 2), "fermé et manifold");
+        let (nu, na) = (uniform.faces.len() as f64, adaptive.faces.len() as f64);
+        assert!((na / nu - 1.0).abs() < 0.25, "nombre de faces proche : {nu} contre {na}");
+        // Faces des bouts (|x| > 3.5) plus petites que celles du milieu (|x| < 1).
+        let mean_area = |m: &PolyMesh, keep: &dyn Fn(f64) -> bool| {
+            let (mut s, mut k) = (0.0, 0.0);
+            for f in &m.faces {
+                let c = f.iter().fold(Vec3::ZERO, |a, &v| a + m.positions[v as usize]) / f.len() as f64;
+                if keep(c.x.abs()) {
+                    let tri = PolyMesh { positions: m.positions.clone(), faces: vec![f.clone()], ..Default::default() };
+                    s += tri.triangulate().surface_area();
+                    k += 1.0;
+                }
+            }
+            s / k
+        };
+        let ends = mean_area(&adaptive, &|x| x > 3.5);
+        let middle = mean_area(&adaptive, &|x| x < 1.0);
+        assert!(middle > 2.0 * ends, "flancs {middle} contre bouts {ends}");
+        assert!(edge_length_spread(&adaptive) > edge_length_spread(&uniform));
+    }
+
+    #[test]
+    fn shading_modes_give_expected_normals() {
+        // Cube : 6 faces, arêtes à 90°.
+        let mut cube = PolyMesh {
+            positions: (0..8)
+                .map(|i| Vec3::new((i & 1) as f64, ((i >> 1) & 1) as f64, ((i >> 2) & 1) as f64))
+                .collect(),
+            faces: vec![
+                vec![0, 2, 3, 1],
+                vec![4, 5, 7, 6],
+                vec![0, 1, 5, 4],
+                vec![2, 6, 7, 3],
+                vec![0, 4, 6, 2],
+                vec![1, 3, 7, 5],
+            ],
+            ..Default::default()
+        };
+        let face_normal = |m: &PolyMesh, fi: usize| {
+            let f = &m.faces[fi];
+            (m.positions[f[1] as usize] - m.positions[f[0] as usize])
+                .cross(m.positions[f[2] as usize] - m.positions[f[0] as usize])
+                .normalized()
+        };
+        for shading in [mesh::Shading::Flat, mesh::Shading::Auto(30.0)] {
+            cube.look.shading = shading;
+            for (fi, cn) in cube.corner_normals().iter().enumerate() {
+                for n in cn {
+                    assert!((n.dot(face_normal(&cube, fi)) - 1.0).abs() < 1e-9, "{shading:?} : arête vive attendue");
+                }
+            }
+        }
+        // Lisse, ou auto avec un grand angle : la normale d'un coin du cube est en diagonale.
+        for shading in [mesh::Shading::Smooth, mesh::Shading::Auto(100.0)] {
+            cube.look.shading = shading;
+            let n = cube.corner_normals()[0][0];
+            assert!((n.dot(face_normal(&cube, 0)) - 1.0 / 3f64.sqrt()).abs() < 1e-6, "{shading:?}");
+        }
     }
 }

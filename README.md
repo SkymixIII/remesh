@@ -7,6 +7,9 @@ Outil en ligne de commande, écrit en Rust, qui **remaille des scans 3D en quads
 - Sortie : `.obj`, `.fbx` ou `.glb`
 - **Textures** : la couleur du scan (texture, matériaux ou couleurs de sommets) est transférée
   sur le nouveau maillage, avec de nouvelles UV et une carte de normales pour les petits détails
+- **Densité adaptative** (option) : petits quads dans les zones anguleuses ou très courbées,
+  grands quads sur les zones plates, pour le même nombre de faces
+- **Ombrage** au choix : Auto (lisse avec arêtes vives), Lisse ou Net, gardé à l'export
 - 100 % de quads par défaut, maillage fermé et propre (pas d'arêtes non-manifold)
 - Rapide : environ 1 s pour un scan de 100 000 triangles, environ 13 s pour 1,6 million (4 cœurs)
 - Deux façons de l'utiliser : une **interface graphique** (`remesh-gui`) ou la **ligne de commande** (`remesh`)
@@ -20,6 +23,10 @@ Outil en ligne de commande, écrit en Rust, qui **remaille des scans 3D en quads
 | Textures : scan d'origine (5 900 triangles) · résultat FBX (3 900 quads) dans Blender · texture générée |
 |---|
 | ![textures](docs/textures.png) |
+
+| Densité uniforme (à gauche) et adaptative, intensité 1 (à droite) : même nombre de faces, plus de détail aux mains et aux pieds |
+|---|
+| ![adaptatif](docs/adaptatif.png) |
 
 | Lapin de Stanford abîmé exprès : bruit, triangles en vrac, faces retournées, doublons, débris (0,8 s) |
 |---|
@@ -48,6 +55,9 @@ Lance `remesh-gui` (double-clic), ou `remesh-gui mon_scan.glb` pour ouvrir direc
 
 1. **Ouvrir** un scan, ou le glisser dans la fenêtre.
 2. Régler le **nombre de faces** (curseur ou raccourcis 1 k / 5 k / 20 k / 50 k) et le type de faces.
+   Cocher **Densité adaptative** pour des quads plus petits dans les zones détaillées, et régler
+   son **intensité**. Section **Ombrage** : Auto, Lisse ou Net (change tout de suite l'aperçu,
+   sans remailler).
 3. Section **Textures** : si le scan a des couleurs, elles seront transférées (taille 1K, 2K ou 4K,
    carte de normales en option). Décocher pour ne garder que la forme.
 4. Cliquer sur **Remailler** (Ctrl+Entrée). Le calcul tourne en arrière-plan.
@@ -80,6 +90,9 @@ Puis dans Blender : *Fichier > Importer > Wavefront (.obj)* (ou *FBX*).
 | `--texture-size N` | Taille de la texture générée, en pixels | 2048 |
 | `--no-textures` | Ne transfère pas la couleur : forme seulement | non |
 | `--no-normal-map` | Pas de carte de normales | non |
+| `-a, --adaptive X` | Densité adaptative, de 0 (uniforme) à 1 (forte). Essayer 0.5 | 0 |
+| `--shading S` | Ombrage : `auto` (lisse, arêtes vives gardées), `smooth` (lisse) ou `flat` (net) | auto |
+| `--auto-angle A` | Angle en degrés au-delà duquel une arête reste vive (avec `auto`) | 30 |
 | `--quad-dominant` | Faces plus grandes avec quelques triangles, au lieu de 100 % de quads | non |
 | `--normal-smoothing N` | Lissage des normales avant calcul. À augmenter si le scan est très bruité | 3 |
 | `--relax N` | Passes de lissage des quads, avec recollage sur le scan | 5 |
@@ -117,6 +130,10 @@ Puis dans Blender : *Fichier > Importer > Wavefront (.obj)* (ou *FBX*).
 5. **Extraction** : les points qui tombent sur le même nœud de grille deviennent un seul
    sommet, et deux nœuds voisins sont reliés par une arête. On lit les faces de ce graphe, on
    bouche les petits trous dus au calcul (pas les vrais trous du scan) et on découpe en quads.
+   Avec la **densité adaptative**, la taille de la grille change d'un point à l'autre : on
+   mesure à quelle vitesse la surface tourne (angle entre les normales voisines), à l'échelle des
+   quads. Plus elle tourne, plus la grille est petite. La taille varie doucement (sinon les quads
+   ne se raccordent pas) et le total de faces reste celui demandé.
 6. **Finition** : quelques passes de lissage, et chaque sommet est recollé sur la surface
    d'origine.
 7. **Textures** (si le scan a des couleurs) : le nouveau maillage est découpé en îlots presque
