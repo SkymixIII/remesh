@@ -628,18 +628,19 @@ pub fn save_glb(path: &Path, mesh: &PolyMesh) -> Result<()> {
             let mut pbr =
                 serde_json::json!({"baseColorFactor": m.color, "metallicFactor": 0.0, "roughnessFactor": 1.0});
             let mut mat = serde_json::json!({"name": m.name, "doubleSided": false});
-            let mut add_image = |img: &crate::mesh::Image, bin: &mut Vec<u8>| -> Result<usize> {
-                let png = crate::texture::encode_png(img)?;
+            let mut add_image = |png: Vec<u8>, bin: &mut Vec<u8>| -> Result<usize> {
                 let v = push_view(bin, &png, None);
                 images.push(serde_json::json!({"bufferView": v, "mimeType": "image/png"}));
                 textures.push(serde_json::json!({"sampler": 0, "source": images.len() - 1}));
                 Ok(textures.len() - 1)
             };
             if let Some(img) = &m.texture {
-                pbr["baseColorTexture"] = serde_json::json!({"index": add_image(img, &mut bin)?});
+                pbr["baseColorTexture"] =
+                    serde_json::json!({"index": add_image(crate::texture::encode_png(&**img)?, &mut bin)?});
             }
             if let Some(img) = &m.normal_map {
-                mat["normalTexture"] = serde_json::json!({"index": add_image(img, &mut bin)?});
+                mat["normalTexture"] =
+                    serde_json::json!({"index": add_image(crate::texture::encode_png(&**img)?, &mut bin)?});
             }
             mat["pbrMetallicRoughness"] = pbr;
             materials.push(mat);

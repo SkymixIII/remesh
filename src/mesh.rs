@@ -6,6 +6,9 @@ use std::sync::Arc;
 /// Image RGBA 8 bits (couleurs sRGB).
 pub type Image = image::RgbaImage;
 
+/// Image RGB 16 bits par canal (cartes de normales : 8 bits font des paliers visibles).
+pub type Image16 = image::ImageBuffer<image::Rgb<u16>, Vec<u16>>;
+
 /// Un matériau : couleur de base (linéaire) et texture de couleur éventuelle.
 #[derive(Clone, Debug)]
 pub struct Material {
@@ -15,7 +18,8 @@ pub struct Material {
     /// Texture de couleur (sRGB).
     pub texture: Option<Arc<Image>>,
     /// Carte de normales (espace tangent, convention OpenGL / MikkTSpace).
-    pub normal_map: Option<Arc<Image>>,
+    /// En 16 bits : avec 8 bits, les faibles variations de normale donnent des bandes à l'ombrage.
+    pub normal_map: Option<Arc<Image16>>,
 }
 
 impl Default for Material {

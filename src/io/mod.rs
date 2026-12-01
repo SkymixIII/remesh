@@ -73,16 +73,15 @@ pub(crate) fn write_texture_files(path: &Path, materials: &[Material]) -> Result
     let mut out = Vec::new();
     for (i, m) in materials.iter().enumerate() {
         let tag = if materials.len() > 1 { format!("{stem}_{i}") } else { stem.to_string() };
-        let write = |img: &Option<std::sync::Arc<crate::mesh::Image>>, kind: &str| -> Result<Option<String>> {
-            let Some(img) = img else { return Ok(None) };
+        let write = |bytes: Option<Vec<u8>>, kind: &str| -> Result<Option<String>> {
+            let Some(bytes) = bytes else { return Ok(None) };
             let name = format!("{tag}_{kind}.png");
-            let bytes = crate::texture::encode_png(img)?;
             std::fs::write(dir.join(&name), bytes)
                 .map_err(|e| anyhow::anyhow!("impossible d'écrire la texture {name} : {e}"))?;
             Ok(Some(name))
         };
-        let color = write(&m.texture, "color")?;
-        let normal = write(&m.normal_map, "normal")?;
+        let color = write(m.texture.as_deref().map(crate::texture::encode_png).transpose()?, "color")?;
+        let normal = write(m.normal_map.as_deref().map(crate::texture::encode_png).transpose()?, "normal")?;
         out.push(TextureFiles { color, normal });
     }
     Ok(out)
