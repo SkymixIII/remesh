@@ -58,8 +58,36 @@ pub fn sample(img: &Image, u: f32, v: f32) -> [f32; 4] {
     })
 }
 
-/// Encode une image en PNG.
-pub fn encode_png(img: &Image) -> anyhow::Result<Vec<u8>> {
+/// Lecture bilinéaire comme `sample`, mais le mélange se fait en linéaire (le bon espace
+/// pour moyenner des couleurs) avec une précision flottante. Renvoie du RGB linéaire.
+pub fn sample_linear(img: &Image, u: f32, v: f32) -> [f32; 3] {
+    static LUT: std::sync::LazyLock<[f32; 256]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|i| to_linear(i as f32 / 255.0)));
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let x = u.rem_euclid(1.0) * w - 0.5;
+    let y = (1.0 - v.rem_euclid(1.0)) * h - 0.5;
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let px = |xi: f32, yi: f32| {
+        let xi = (xi as i64).rem_euclid(img.width() as i64) as u32;
+        let yi = (yi as i64).rem_euclid(img.height() as i64) as u32;
+        img.get_pixel(xi, yi).0
+    };
+    let (a, b, c, d) = (px(x0, y0), px(x0 + 1.0, y0), px(x0, y0 + 1.0), px(x0 + 1.0, y0 + 1.0));
+    std::array::from_fn(|k| {
+        let l = |p: [u8; 4]| LUT[p[k] as usize];
+        let top = l(a) * (1.0 - fx) + l(b) * fx;
+        let bot = l(c) * (1.0 - fx) + l(d) * fx;
+        top * (1.0 - fy) + bot * fy
+    })
+}
+
+/// Encode une image (8 ou 16 bits) en PNG.
+pub fn encode_png<P>(img: &image::ImageBuffer<P, Vec<P::Subpixel>>) -> anyhow::Result<Vec<u8>>
+where
+    P: image::Pixel + image::PixelWithColorType,
+    [P::Subpixel]: image::EncodableLayout,
+{
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png)?;
     Ok(out.into_inner())

@@ -5,9 +5,9 @@
 //! calcule aussi une carte de normales qui rend les petits détails perdus au remaillage.
 
 use crate::math::{HashMap, Vec3};
-use crate::mesh::{Image, PolyMesh, TriMesh};
+use crate::mesh::{Image, Image16, PolyMesh, TriMesh};
 use crate::project::TriGrid;
-use crate::texture::{sample, to_linear, to_srgb};
+use crate::texture::{sample_linear, to_srgb};
 use bevy_mikktspace::{Geometry, TangentSpace, generate_tangents};
 use rayon::prelude::*;
 
@@ -18,7 +18,7 @@ pub struct BakeOptions {
 
 pub struct Baked {
     pub color: Image,
-    pub normal: Option<Image>,
+    pub normal: Option<Image16>,
 }
 
 /// Le scan d'origine, découpé en triangles, avec ce qu'il faut pour lire sa couleur.
@@ -151,9 +151,9 @@ pub fn bake(source: &PolyMesh, target: &PolyMesh, uv: &[Vec<[f32; 2]>], opts: &B
             if let (Some(tex), Some(tuv)) = (&m.texture, src.uv[ti as usize]) {
                 let u = (tuv[0][0] as f64 * w[0] + tuv[1][0] as f64 * w[1] + tuv[2][0] as f64 * w[2]) as f32;
                 let v = (tuv[0][1] as f64 * w[0] + tuv[1][1] as f64 * w[1] + tuv[2][1] as f64 * w[2]) as f32;
-                let s = sample(tex, u, v);
+                let s = sample_linear(tex, u, v);
                 for (c, s) in col.iter_mut().zip(s) {
-                    *c *= to_linear(s);
+                    *c *= s;
                 }
             }
         }
@@ -296,19 +296,56 @@ pub fn bake(source: &PolyMesh, target: &PolyMesh, uv: &[Vec<[f32; 2]>], opts: &B
         }
     }
     let mean = if k > 0.0 { mean.map(|m| (m / k) as f32) } else { [1.0; 3] };
-    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    // Couleur en 8 bits sRGB avec tramage (dithering) : un dégradé lent tombe sinon sur
+    // quelques valeurs entières et forme des bandes. Un bruit d'environ 1/255, invisible,
+    // suffit à les casser. Le fond (hors îlots) reste uni pour bien se compresser.
     let mut color = Image::new(opts.size, opts.size);
     for (i, px) in color.pixels_mut().enumerate() {
         let c = if filled[i] { col[i] } else { mean };
-        px.0 = [to8(to_srgb(c[0])), to8(to_srgb(c[1])), to8(to_srgb(c[2])), 255];
+        px.0 = [0, 1, 2, 3].map(|k| {
+            if k == 3 {
+                return 255;
+            }
+            let d = if filled[i] { dither(i as u32, k as u32) } else { 0.0 };
+            (to_srgb(c[k]) * 255.0 + 0.5 + d).clamp(0.0, 255.0) as u8
+        });
     }
+    // Carte de normales en 16 bits : en 8 bits, les petites variations de normale (une
+    // surface lisse, justement) se figent en plages de même valeur, très visibles à l'ombrage.
     let normal = opts.normal_map.then(|| {
-        let mut img = Image::new(opts.size, opts.size);
+        let mut img = Image16::new(opts.size, opts.size);
         for (i, px) in img.pixels_mut().enumerate() {
             let n = if filled[i] { nor[i] } else { [0.5, 0.5, 1.0] };
-            px.0 = [to8(n[0]), to8(n[1]), to8(n[2]), 255];
+            px.0 = n.map(|v| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16);
         }
         img
     });
     Baked { color, normal }
+}
+
+/// Bruit de tramage triangulaire dans [-1, 1] (en unités de 1/255), déterministe :
+/// le même pixel donne toujours le même bruit, donc le résultat est reproductible.
+fn dither(i: u32, channel: u32) -> f32 {
+    let h = |mut x: u32| {
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x7feb_352d);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x846c_a68b);
+        x ^ (x >> 16)
+    };
+    let a = h(i.wrapping_mul(3).wrapping_add(channel));
+    let b = h(a ^ 0x9e37_79b9);
+    (a >> 8) as f32 / (1 << 24) as f32 + (b >> 8) as f32 / (1 << 24) as f32 - 1.0
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dither_is_small_and_centered() {
+        let n = 100_000;
+        let v: Vec<f32> = (0..n).map(|i| super::dither(i, i % 3)).collect();
+        assert!(v.iter().all(|x| x.abs() <= 1.0));
+        let mean = v.iter().sum::<f32>() / n as f32;
+        assert!(mean.abs() < 0.01, "bruit décentré : {mean}");
+    }
 }

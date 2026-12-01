@@ -140,7 +140,9 @@ Puis dans Blender : *Fichier > Importer > Wavefront (.obj)* (ou *FBX*).
    plats, dépliés à plat et rangés dans une image carrée (de nouvelles UV, comme le
    *Smart UV Project* de Blender). Puis, pour chaque pixel de la nouvelle image, on cherche le
    point le plus proche sur le scan d'origine et on y lit sa couleur (*bake*). La carte de normales
-   garde l'aspect des petits reliefs perdus au remaillage.
+   garde l'aspect des petits reliefs perdus au remaillage. Pour éviter les bandes (*banding*) sur
+   les dégradés lents, la couleur est tramée (bruit d'environ 1/255, invisible) et la carte de
+   normales est enregistrée en PNG 16 bits.
 
 Les étapes 3 et 4 reprennent la méthode d'*Instant Meshes* (Jakob, Tarini, Panozzo,
 Sorkine-Hornung, 2015). Elles sont calculées sur une hiérarchie de maillages, du plus grossier
